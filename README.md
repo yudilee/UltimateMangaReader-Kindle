@@ -44,7 +44,7 @@ This project is a Kindle port of **[UltimateMangaReader](https://github.com/Rain
 | --- | --- |
 | **Jailbreak** | Required (e.g. WinterBreak / LanguageBreak / WatchThis). |
 | **Firmware / ABI** | **Kindle firmware `5.16.3` or newer (`armhf` / hard-float)**. Older soft-float (`armel`, firmware `≤ 5.16.2`) devices are **not** compatible with the prebuilt `armhf` binary. |
-| **Tested On** | Kindle Paperwhite 5 (11th Gen, MT8110, 300 DPI, firmware `5.19.x`). Should also work on other `armhf` Kindles (PW6 / 12th Gen, PW4 on 5.16.3+, Kindle Basic 11th Gen, Oasis 3, Scribe). |
+| **Tested On** | **Kindle Paperwhite 2021** (11th Gen / PW5, MT8110, 300 DPI, firmware `5.19.x`). **Not yet tested on other Kindle models** — other `armhf` Kindles on firmware `5.16.3+` (e.g. PW6 / 12th Gen, PW4 on 5.16.3+, Basic 11th Gen, Oasis 3, Scribe) may work, but are untested. |
 | **Launcher** | **KUAL** (recommended) and/or **Scriptlet support** (for the Kindle Home Library tile). |
 
 ---
