@@ -420,7 +420,12 @@ Build 14:35:13, deploy tertunda (Kindle ter-unmount).
 - Menu → **Storage** (dulu "Clear Downloads") sekarang menampilkan: ruang bebas, total cache, dan
   rinciannya (daftar manga / gambar halaman / cover & info). Dihitung dari satu penelusuran
   `cache/<sumber>/<hash>/` dan ditampilkan setelah dialog tergambar ("Calculating…").
-- **Cadangan ruang**: unduhan berhenti bersih di bawah 25 MB (`DownloadFileJob` gagal dengan
+- **Batas cache gambar halaman** (`CacheImagesLimitMb` = 150 MB): satu JPEG abu-abu 1236x1648 q85
+  kira-kira 0,3–0,5 MB, jadi satu chapter 20 halaman = 6–10 MB dan seri panjang akan menelan seluruh
+  userstore. Manga yang paling lama tidak dibaca kehilangan halaman-halamannya (halaman diunduh lagi
+  bila diperlukan); daftar, cover, info, dan progress **tidak** disentuh. Evakuasi berjalan saat
+  start dan setiap 200 unduhan.
+- **Cadangan ruang**: unduhan berhenti bersih di bawah 40 MB (`DownloadFileJob` gagal dengan
   `Error::Storage`, bukan memenuhi userstore sampai setelan/progress tidak bisa ditulis lagi).
   Update daftar menolak mulai bila ruang < 80 MB (update menulis ulang semua daftar).
 - Saat start, bila ruang < 150 MB aplikasi memberi tahu sekali, dengan petunjuk ke Menu → Storage.

@@ -1,28 +1,34 @@
-From 3ea2857a7f3b640f613c99754b0337d4ff08ef2e Mon Sep 17 00:00:00 2001
+From 894e7e80e241c29036910d2f0807a7aad999d2d9 Mon Sep 17 00:00:00 2001
 From: yudilee <yudi@hartonomotor-group.com>
 Date: Mon, 14 Dec 2026 14:35:25 +0700
-Subject: [PATCH] Storage management: see the free space, what the cache is
- made of, and keep a reserve
+Subject: [PATCH] Storage management: see the free space, cap the cache, keep a
+ reserve
 
 - The clear-cache dialog is now 'Storage' (Menu -> Storage): free space, total cache, and the split
   between manga lists, page images and covers/infos, measured in one walk of cache/<source>/<hash>/
-  and refreshed after it draws. It warns when the free space is below the reserve.
-- Downloads stop cleanly at StorageMinFreeMb (25 MB): DownloadFileJob fails with Error::Storage
+  and refreshed after it draws. It warns when the free space is below the reserve, and the
+  '+ progress and favorites' button needs a second tap because it wipes the library.
+- Page images are the only unbounded part of the cache (a 1236x1648 gray JPEG at quality 85 is
+  about 0.3-0.5 MB, a 20 page chapter 6-10 MB), so they are capped at CacheImagesLimitMb (150 MB):
+  the least recently read mangas lose their pages, which are downloaded again when needed. Eviction
+  runs at startup and every 200 downloads; lists, covers, infos and progress are never touched.
+- Downloads stop cleanly at StorageMinFreeMb (40 MB): DownloadFileJob fails with Error::Storage
   instead of filling the userstore, which would also break the app's own settings/progress writes.
 - A list update refuses to start below 80 MB free (an update rewrites every list).
 - At startup, below 150 MB free the app says so once, pointing at Menu -> Storage.
 ---
- src/downloadfilejob.cpp          | 13 +++++++++++
- src/mangalistupdater.cpp         | 13 +++++++++++
- src/utils.cpp                    | 32 ++++++++++++++++++++++++++
- src/utils.h                      | 18 +++++++++++++++
- src/widgets/clearcachedialog.cpp | 39 ++++++++++++++++++++++++--------
- src/widgets/mainwidget.cpp       | 10 ++++++++
+ src/downloadfilejob.cpp          | 21 +++++++
+ src/mangalistupdater.cpp         | 13 +++++
+ src/utils.cpp                    | 95 ++++++++++++++++++++++++++++++++
+ src/utils.h                      | 27 +++++++++
+ src/widgets/clearcachedialog.cpp | 46 +++++++++++++---
+ src/widgets/clearcachedialog.h   |  4 ++
+ src/widgets/mainwidget.cpp       | 16 ++++++
  src/widgets/menudialog.ui        |  2 +-
- 7 files changed, 117 insertions(+), 10 deletions(-)
+ 8 files changed, 215 insertions(+), 9 deletions(-)
 
 diff --git a/src/downloadfilejob.cpp b/src/downloadfilejob.cpp
-index 2a2f17f..10bbae9 100644
+index 2a2f17f..f4b9039 100644
 --- a/src/downloadfilejob.cpp
 +++ b/src/downloadfilejob.cpp
 @@ -1,5 +1,7 @@
@@ -33,10 +39,18 @@ index 2a2f17f..10bbae9 100644
  DownloadFileJob::DownloadFileJob(QNetworkAccessManager *networkManager, const DownloadRequest &request,
                                   const QString &localFilePath)
      : DownloadJobBase(networkManager, request), filepath(localFilePath), partFile()
-@@ -26,6 +28,17 @@ void DownloadFileJob::startAttempt()
+@@ -26,6 +28,25 @@ void DownloadFileJob::startAttempt()
          return;
      }
  
++    // A walk of the cache is too costly per file: every so often keep the page images within the cap.
++    static int downloadsSinceEviction = 0;
++    if (++downloadsSinceEviction >= 200)
++    {
++        downloadsSinceEviction = 0;
++        evictOldImages(CacheImagesLimitMb);
++    }
++
 +    // The userstore is small: filling it up would break the app's own writes (settings, progress,
 +    // infos) as well, so every download stops once the reserve is used up.
 +    const qint64 freeMb = getFreeSpace();
@@ -82,10 +96,18 @@ index aa093c2..fc190b3 100644
      if (updating)
      {
 diff --git a/src/utils.cpp b/src/utils.cpp
-index ea83b7b..346718c 100644
+index ea83b7b..84fdeb3 100644
 --- a/src/utils.cpp
 +++ b/src/utils.cpp
-@@ -72,6 +72,38 @@ bool removeDir(const QString& path, const QString& ignore)
+@@ -1,5 +1,7 @@
+ #include "utils.h"
+ 
++#include <algorithm>
++
+ #include <unistd.h>
+ 
+ #ifdef __ARM_NEON__
+@@ -72,6 +74,99 @@ bool removeDir(const QString& path, const QString& ignore)
      return result;
  }
  
@@ -121,21 +143,87 @@ index ea83b7b..346718c 100644
 +    return breakdown;
 +}
 +
++qint64 evictOldImages(qint64 limitMb)
++{
++    constexpr qint64 mb = 1024 * 1024;
++
++    struct ImagesDir
++    {
++        QString path;
++        qint64 bytes;
++        qint64 lastWrite;
++    };
++
++    QList<ImagesDir> dirs;
++    qint64 total = 0;
++    const QDir cache(CONF.cacheDir);
++    for (const QFileInfo &sourceDir : cache.entryInfoList(QDir::Dirs | QDir::NoDotAndDotDot))
++    {
++        const QString sourceName = sourceDir.fileName();
++        if (sourceName == QLatin1String("mangalists") || sourceName == QLatin1String("sources"))
++            continue;
++
++        const QDir source(sourceDir.absoluteFilePath());
++        for (const QFileInfo &mangaDir : source.entryInfoList(QDir::Dirs | QDir::NoDotAndDotDot))
++        {
++            const QString imagesPath = mangaDir.absoluteFilePath() + "/images";
++            const QDir images(imagesPath);
++            if (!images.exists())
++                continue;
++
++            const qint64 bytes = dirSize(imagesPath + "/");
++            if (bytes <= 0)
++                continue;
++
++            // the newest page in it says when the manga was read last
++            qint64 lastWrite = QFileInfo(imagesPath).lastModified().toSecsSinceEpoch();
++            const auto files = images.entryInfoList(QDir::Files | QDir::Hidden);
++            for (const QFileInfo &file : files)
++                lastWrite = qMax(lastWrite, file.lastModified().toSecsSinceEpoch());
++
++            dirs.append({imagesPath, bytes, lastWrite});
++            total += bytes;
++        }
++    }
++
++    if (total <= limitMb * mb)
++        return 0;
++
++    std::sort(dirs.begin(), dirs.end(),
++              [](const ImagesDir &a, const ImagesDir &b) { return a.lastWrite < b.lastWrite; });
++
++    qint64 freed = 0;
++    for (const ImagesDir &dir : dirs)
++    {
++        if (total - freed <= limitMb * mb)
++            break;
++        if (QDir(dir.path).removeRecursively())
++            freed += dir.bytes;
++    }
++
++    return freed / mb;
++}
++
  qint64 getCacheSize()
  {
      qint64 size = dirSize(CONF.cacheDir) / 1024 / 1024;
 diff --git a/src/utils.h b/src/utils.h
-index a2efe35..6672a1d 100644
+index a2efe35..dd0135e 100644
 --- a/src/utils.h
 +++ b/src/utils.h
-@@ -50,6 +50,24 @@ bool removeDir(const QString& path, const QString& ignore = "");
+@@ -50,6 +50,33 @@ bool removeDir(const QString& path, const QString& ignore = "");
  qint64 getCacheSize();
  qint64 getFreeSpace();
  
 +// The userstore is small (about 6 GB on a PW5) and the cache grows with every page that is read.
 +// Downloads stop below StorageMinFreeMb, and below StorageWarnFreeMb the user is told to free space.
-+constexpr qint64 StorageMinFreeMb = 25;
++constexpr qint64 StorageMinFreeMb = 40;
 +constexpr qint64 StorageWarnFreeMb = 150;
++// Page images are the only part of the cache that grows without bound: a 1236x1648 gray JPEG at
++// quality 85 is about 0.3-0.5 MB, so a 20 page chapter is 6-10 MB and a long series would take the
++// whole userstore. The mangas read least recently lose their pages at this limit (a page that is
++// needed again is downloaded again).
++constexpr qint64 CacheImagesLimitMb = 150;
 +// a list update writes about as much as the lists already take
 +constexpr qint64 StorageListsFreeMb = 80;
 +
@@ -150,11 +238,15 @@ index a2efe35..6672a1d 100644
 +};
 +CacheBreakdown getCacheBreakdown();
 +
++// Deletes the page images of the least recently read mangas until they take at most limitMb.
++// Lists, covers, infos and the progress are never touched. Returns the MB it freed.
++qint64 evictOldImages(qint64 limitMb);
++
  unsigned long long getTotalSystemMemory();
  // The memory that is free or only holds caches the kernel drops when it needs the memory.
  unsigned long long getFreeSystemMemory();
 diff --git a/src/widgets/clearcachedialog.cpp b/src/widgets/clearcachedialog.cpp
-index b8af4c4..4ec17f0 100644
+index b8af4c4..3a98b86 100644
 --- a/src/widgets/clearcachedialog.cpp
 +++ b/src/widgets/clearcachedialog.cpp
 @@ -1,6 +1,9 @@
@@ -176,7 +268,7 @@ index b8af4c4..4ec17f0 100644
      ui->pushButtonClear1->setFixedHeight(SIZES.buttonSize);
      ui->pushButtonClear2->setFixedHeight(SIZES.buttonSize);
      ui->pushButtonClear3->setFixedHeight(SIZES.buttonSize);
-@@ -29,15 +34,14 @@ void ClearCacheDialog::adjustUI()
+@@ -29,15 +34,17 @@ void ClearCacheDialog::adjustUI()
      ui->pushButtonClearInvalidFavs->setProperty("type", "borderless");
  
      ui->labelTitle->setStyleSheet("font-size: 15pt");
@@ -190,13 +282,15 @@ index b8af4c4..4ec17f0 100644
 -
 -                      .arg(getFreeSpace());
 -    ui->labelCacheSize->setText(str);
--
++    confirmClearAll = false;
++    ui->pushButtonClear3->setText(QStringLiteral("+ progress and favorites"));
+ 
 +    // the walk over the cache takes a moment with many mangas: draw first, then measure
 +    ui->labelCacheSize->setText(QStringLiteral("Calculating…"));
      QTimer::singleShot(0, this, &ClearCacheDialog::updateLabel);
  
      QDialog::open();
-@@ -45,10 +49,27 @@ void ClearCacheDialog::open()
+@@ -45,10 +52,27 @@ void ClearCacheDialog::open()
  
  void ClearCacheDialog::updateLabel()
  {
@@ -228,8 +322,36 @@ index b8af4c4..4ec17f0 100644
  }
  
  void ClearCacheDialog::on_pushButtonCancel_clicked()
+@@ -68,6 +92,12 @@ void ClearCacheDialog::on_pushButtonClear2_clicked()
+ 
+ void ClearCacheDialog::on_pushButtonClear3_clicked()
+ {
++    if (!confirmClearAll)
++    {
++        confirmClearAll = true;
++        ui->pushButtonClear3->setText(QStringLiteral("Tap again: this deletes your favorites too"));
++        return;
++    }
+     done(ClearAll);
+ }
+ 
+diff --git a/src/widgets/clearcachedialog.h b/src/widgets/clearcachedialog.h
+index 958290d..0a115aa 100644
+--- a/src/widgets/clearcachedialog.h
++++ b/src/widgets/clearcachedialog.h
+@@ -21,6 +21,10 @@ public:
+ 
+     void open() override;
+ 
++private:
++    // "+ progress and favorites" wipes the library too: it needs a second tap
++    bool confirmClearAll = false;
++
+ private slots:
+     void on_pushButtonCancel_clicked();
+ 
 diff --git a/src/widgets/mainwidget.cpp b/src/widgets/mainwidget.cpp
-index 2838144..3bcc3e9 100644
+index 2838144..e7e442a 100644
 --- a/src/widgets/mainwidget.cpp
 +++ b/src/widgets/mainwidget.cpp
 @@ -2,6 +2,8 @@
@@ -241,12 +363,18 @@ index 2838144..3bcc3e9 100644
  #include "device.h"
  #include "stacktrace.h"
  
-@@ -345,6 +347,14 @@ void MainWidget::showEvent(QShowEvent *event)
+@@ -345,6 +347,20 @@ void MainWidget::showEvent(QShowEvent *event)
      QWidget::showEvent(event);
      updateDitheringMode();
  
 +    // Say it once per start instead of letting the cache fill the userstore: downloads stop at
 +    // StorageMinFreeMb, so this is the moment to clear something (Menu -> Storage).
++    // Page images are the part that grows without bound: drop the ones of the mangas read least
++    // recently once they take more than the cap (a page is downloaded again when it is needed).
++    const qint64 freedMb = evictOldImages(CacheImagesLimitMb);
++    if (freedMb > 0)
++        qDebug() << "Storage: freed" << freedMb << "MB of page images (cap" << CacheImagesLimitMb << "MB)";
++
 +    if (getFreeSpace() < StorageWarnFreeMb)
 +        showErrorMessage(QStringLiteral("Storage: %1 MB free. Downloads stop below %2 MB - free up space in "
 +                                        "Menu -> Storage.")
