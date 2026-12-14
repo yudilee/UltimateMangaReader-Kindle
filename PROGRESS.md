@@ -554,3 +554,25 @@ Rencana (satu pass, ~3 berkas + setelan):
 4. Dialog Settings: baris "Split tall pages (webtoon)".
 5. Uji di perangkat: chapter webtoon Keikomik (halaman 1 strip panjang) — ganti halaman harus memotong,
    bukan menggulir; manga biasa tidak berubah (tidak ada halaman lebih tinggi dari layar).
+
+## 31. Antrean: sumber berikutnya (belum dikerjakan)
+
+Sudah terverifikasi dari host:
+
+- **komiknesia.web.id** (200): WordPress tema `mangastream1.3`; info `/manga/<slug>/`, chapter
+  `/<slug>-chapter-<n>/`, daftar `/manga/?order=update&page=N`, cover di `i0.wp.com` (Jetpack).
+  Langkah: cek apakah ada sitemap (`/sitemap_index.xml`) untuk daftar; kalau tidak, pakai halaman
+  `/manga/` berpaginasi.
+- **mangakatana.com** (200, robots membolehkan): tema sendiri; `/manga/<slug>`, chapter
+  `/manga/<slug>/c<num>`; gambar kemungkinan di `var thzq`/`<img>` pada halaman chapter.
+- **mangafire.to** (200, robots membolehkan): aplikasi Nuxt/JS, halaman lewat `/api/read/...` —
+  paling rapuh, fallback terakhir.
+- **komiku.org**: sitemap series/chapter ada, tetapi gambar chapter dimuat oleh skrip (bukan `<img>`),
+  jadi butuh endpoint gambarnya dulu.
+- **mangahub.io**: 403 Cloudflare challenge — tidak layak.
+
+Pola kerja per sumber: ambil html mentah (manga + chapter) → `mangasources/<id>.yaml` (info) +
+`<id>.lua` (list/chapters/pages) → naikkan versi di `sources/index.yaml` → deploy (tools/merge-sources.py
+memasang/memperbarui `bin/cache/sources`) → uji di perangkat, log per langkah.
+
+Antrean: **komiknesia → mangakatana → (mangafire bila perlu)**, lalu fitur webtoon (§30).
