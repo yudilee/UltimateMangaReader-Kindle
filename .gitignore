@@ -1,0 +1,22 @@
+# The upstream app is a separate clone; its port is in patches/ (see README.md)
+/umr/
+
+# The koxtoolchain archive and the extracted toolchain (installed under ~/kindle)
+/kindlehf.tar.zst
+/x-tools/
+
+# build output
+/painttest/build/
+/fjclear/fjclear
+/probe/probe
+/probe/gate
+/probe/gate2
+/probe/gate3
+/probe/gate4
+
+# the platform plugin builds in ~/kindle/qpa-kindle (FBInk is 40 MB, see README.md)
+/qpa-kindle/FBInk/
+/qpa-kindle/build/
+
+*.o
+*.log

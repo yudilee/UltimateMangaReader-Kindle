@@ -1,0 +1,68 @@
+# Ringkasan Progres Porting UltimateMangaReader: Kobo ke Kindle Paperwhite 5
+
+*Status per 13 Desember 2026 - PT Hartono Raya Motor / riset perangkat pribadi*
+
+## 1. Status Singkat
+
+Aplikasi sudah berjalan di Kindle: antarmuka tampil, sentuh bekerja, jaringan dan TLS hidup, enam sumber manga (Lua/YAML) ikut terbawa dan indeks sumber berhasil diunduh dari perangkat. Belum siap dipakai harian karena dua hal: grid pustaka masih kosong sampai proses update sumber selesai, dan jalur launcher yang mematikan UI Amazon belum aman bila USBnet sedang aktif (pernah membuat perangkat wedge satu kali).
+
+## 2. Target Dan Batasan
+
+- Perangkat: Kindle Paperwhite 5 (2021), firmware 5.19.2, kernel 4.9.77-lab126, armv7, RAM efektif ~474 MB.
+- Panel 1236x1648, framebuffer 8 bit per piksel, touch /dev/input/event1 (MT protocol B).
+- Tanpa server, tanpa PC, tanpa Waydroid/Anbox (namespace dan binder tidak tersedia di kernel ini).
+- Host build tanpa root: tanpa paket autoconf/automake/libtool, Qt6 distro tidak dipakai.
+
+## 3. Yang Sudah Dibangun
+
+- Toolchain: koxtoolchain rilis 2026.08, GCC 14.4.0 (NiLuJe), sysroot glibc 2.18.
+- Qt 6.12.1 cross-build untuk Kindle (73 MB, 11 pustaka libQt6*.so.6), host memakai Qt desktop 6.12.1 yang sama.
+- QPA plugin libkindle.so 1,5 MB di atas FBInk (IMAGE=1 DRAWING=1 INPUT=1), menggantikan plugin Kobo.
+- Aplikasi UltimateMangaReader 2,3 MB, dibangun dari upstream commit 72690a0 (branch master).
+- Bundle di /mnt/us/extensions/umr: qt/lib (SONAME berupa salinan nyata karena vfat tidak mendukung symlink), plugins/platforms, plugins/imageformats, plugins/tls, plugins/iconengines, certs/cacert.pem, fonts.
+- Launcher run-umr.sh: deteksi job UI (lab126), hentikan UI, tahan frontlight, hidupkan wifid + default route, pulihkan UI lewat EXIT trap, dan bersihkan panel dengan fjclear sebelum UI kembali.
+- Tiga entri KUAL: Reader (UI dimatikan), Reader (UI dibiarkan hidup), dan probe/paint test.
+
+## 4. Yang Sudah Terbukti Di Perangkat
+
+- Teks tampil tajam tanpa shear setelah stride gambar dipadatkan sebelum dikirim ke FBInk.
+- Sentuh terkalibrasi: tap terdeteksi dari ABS_MT_TRACKING_ID = -1, bukan BTN_TOUCH.
+- Jaringan: default route ada, TLS dengan CA bundle yang dikirim sendiri, uji tcp 1.1.1.1:443 = true, index.yaml sumber benar-benar terunduh dari raw.githubusercontent.com.
+- Frontlight: max_brightness 2047, ditahan di 1023 selama aplikasi berjalan dan dipulihkan saat keluar.
+- Baterai dibaca dari sysfs (/sys/class/power_supply/bd71827_bat/capacity) karena lipc mati bersama UI.
+- Setiap jalur penutupan aplikasi (tombol Close, menu, timer, suspend) sudah diberi log tersendiri.
+
+## 5. Masalah Yang Ditemukan Dan Perbaikannya
+
+| Gejala | Sebab | Perbaikan |
+| --- | --- | --- |
+| Teks miring dan ghost panjang | QImage menambah padding bytesPerLine, FBInk menganggap stride padat | salin baris per baris ke buffer padat sebelum fbink_print_raw_data |
+| Panel tampak mati | aplikasi menulis brightness 0 saat start | nilai 0 diperlakukan sebagai 'pertahankan level sistem' |
+| Aplikasi tertutup sendiri sekitar 1 detik | batteryLevel() mengembalikan -1 setelah UI mati, timer close ikut jalan | baca sysfs dan laporkan nilai aman, bukan 0/-1 |
+| WiFi mati setelah UI dihentikan | job wifid ikut mati, route hilang walau lease masih ada | start wifid lalu tambahkan default route sendiri |
+| Dialog airplane mode berulang | properti wirelessEnable tidak bisa melawan airplane mode | pastikan wireless aktif di UI sebelum launch |
+| Tombol Update membuka toko Kindle | frame aplikasi sudah mati tapi tetap tampil, tap masuk ke framework | fjclear -b (flash GC16) sebelum UI dikembalikan |
+| Perangkat wedge saat aplikasi diluncurkan lewat USBnet | gadget dilepas saat lab126 dimatikan lalu dipasang lagi | jangan launch lewat jalur kabel; pakai mode UI-dibiarkan-hidup |
+| SSH tanpa password ditolak terus | dropbear dipatch: path authorized_keys di-hardcode dan cek permission dimatikan | tulis kunci ke /mnt/us/usbnetlite/etc/dropbear/authorized_keys setelah MRPI selesai |
+
+## 6. Yang Masih Terbuka
+
+- Grid pustaka kosong: bergantung pada selesainya pembaruan indeks sumber (dialog Update).
+- Jalur penutupan aplikasi belum dipastikan: perlu satu kali jalan untuk melihat log mana yang muncul.
+- Mode UI-dibiarkan-hidup belum diuji; ini jalur aman yang harus dicoba lebih dulu.
+- Refresh sebagian masih menumpuk pada area besar; perlu GC16 flashing untuk perubahan lebih dari separuh panel.
+
+## 7. Keputusan Berikutnya
+
+Rekomendasi: berhenti memelihara host Qt, pindahkan mesin sumber ke plugin KOReader. Alasannya terukur: yang mahal dan sudah teruji di KOReader adalah libmupdf (dekode CBZ/gambar), page cache kopt, widget/UIManager beserta gesture, dan launcher yang menangani lab126, radio, frontlight dan suspend. Mesin sumber UMR hanya memakai enam primitif (http.get, http.start, http.parallel, http.waitAny, html.text, json.decode) di 2.066 baris Lua, sehingga dapat dipindahkan tanpa menyentuh UI.
+
+Rencana: plugin koreader/plugins/<nama>.koplugin yang mengambil alih layar penuh (daftar sumber - daftar seri - daftar chapter - buka halaman), halaman dikirim sebagai CBZ store-only atau langsung ke pembaca bawaan/Meguru. Pekerjaan: shim HTTP/HTML/JSON dan konversi YAML ke JSON saat build (satu malam), UI plugin (beberapa malam), penulis zip di Lua (~120 baris).
+
+Port Qt tidak dibuang: tetap menjadi cadangan, dan seluruh pengetahuan FBInk/framebuffer tetap berguna bila kelak butuh host sendiri.
+
+## 8. Cara Kerja Harian
+
+- Shell tanpa password: ~/dev/kindle-umr/kindle-ssh.sh 'perintah' (kabel, fallback WiFi).
+- Kirim berkas: kindle-ssh.sh -put <lokal> <tujuan> (memakai stream, karena dropbear tanpa sftp-server).
+- Deploy bundle: ~/dev/kindle-umr/deploy-umr.sh saat userstore ter-mount.
+- Log aplikasi: /mnt/us/extensions/umr/umr.log; log panel: extensions/umr/painttest.log.

@@ -1,0 +1,644 @@
+From cae1f29915dbc255d501e4510f271def66414eed Mon Sep 17 00:00:00 2001
+From: yudilee <yudi@hartonomotor-group.com>
+Date: Mon, 14 Dec 2026 09:13:35 +0700
+Subject: [PATCH] Kindle Paperwhite 5 (arm-kindlehf) port
+
+Adds a `kindle` build (CONFIG+=kindle) with a Device backend written against
+measurements taken on a PW5 (FW 5.19.2, MT8110 "Bellatrix"): fb 1236x1648 at
+8bpp, touch /dev/input/event1 "pt_mt" (MT protocol B, raw == fb coordinates),
+power key /dev/input/event0 "bd71828-pwrkey", frontlight fp9966-bl0/bl1,
+battery from /sys/class/power_supply/*/capacity (lipc dies with the framework),
+wifi through lipc com.lab126.cmd, suspend through /sys/power/state.
+
+Notable details:
+- powerKey()/sleepCoverKey() return the Qt keys the platform plugin emits, not
+  the evdev codes; comparing QKeyEvent::key() with KEY_POWER (116) never matched.
+- batteryLevel() must never report an unknown level as low: MainWidget's
+  timerTick() closed the app when lipc returned -1 after the framework stopped.
+- the app is designed for 108 dpi logical metrics (src/sizes.h), the plugin is
+  run with logicaldpitarget=108 (see server-files/run-umr.sh).
+- the `else` of the kobo block is chained (else:kindle) so a Kobo build does not
+  also compile the desktop backend.
+- favoritesmanager: QList::append(Entry{...}) to pick the right overload in 6.12.
+
+Diagnostics (kept for the port): main.cpp logs which exit path Qt takes,
+mainwidget.cpp logs every close() source, MainWidget::closeEvent prints a
+backtrace with UMR_DEBUG_CLOSE=1.
+---
+ UltimateMangaReader.pro    |  11 +-
+ src/device_kindle.cpp      | 400 +++++++++++++++++++++++++++++++++++++
+ src/favoritesmanager.cpp   |   2 +-
+ src/main.cpp               |  21 ++
+ src/stacktrace.cpp         |  11 +
+ src/stacktrace.h           |   4 +
+ src/widgets/mainwidget.cpp |  24 ++-
+ src/widgets/mainwidget.h   |   1 +
+ 8 files changed, 469 insertions(+), 5 deletions(-)
+ create mode 100644 src/device_kindle.cpp
+
+diff --git a/UltimateMangaReader.pro b/UltimateMangaReader.pro
+index de6d44e..77a5f06 100644
+--- a/UltimateMangaReader.pro
++++ b/UltimateMangaReader.pro
+@@ -16,8 +16,15 @@ kobo {
+ 
+     target.path = /mnt/onboard/.adds/UltimateMangaReader
+     INSTALLS += target
+-}
+-else { # default is desktop
++} else:kindle {
++    # arm-kindlehf (PW5 on FW >= 5.16.3). Image pipeline libs come from the koxtoolchain sysroot.
++    LIBS += -lturbojpeg -lpng -lwebp
++    # The backend is built for the toolchain's old kernel headers, like the Kobo one.
++    QMAKE_CXXFLAGS += -Wno-error=implicit-function-declaration
++    SOURCES += src/device_kindle.cpp
++    target.path = /mnt/us/extensions/umr
++    INSTALLS += target
++} else { # default is desktop
+     # the native image pipeline uses the tj3 api of libjpeg-turbo 3.0+
+     CONFIG += link_pkgconfig
+     PKGCONFIG += libturbojpeg libpng libwebp
+diff --git a/src/device_kindle.cpp b/src/device_kindle.cpp
+new file mode 100644
+index 0000000..26a23e2
+--- /dev/null
++++ b/src/device_kindle.cpp
+@@ -0,0 +1,400 @@
++#include <fcntl.h>
++#include <linux/fb.h>
++#include <linux/input.h>
++#include <sys/ioctl.h>
++#include <unistd.h>
++
++#include <QDebug>
++#include <QDir>
++#include <QFile>
++#include <QFileInfo>
++#include <QGuiApplication>
++#include <QLibraryInfo>
++#include <QProcess>
++#include <QRegularExpression>
++#include <QTcpSocket>
++#include <QThread>
++#include <QTimer>
++
++#include "device.h"
++
++// Kindle backend (Paperwhite 11th gen / MT8110 "Bellatrix", firmware 5.19.x, jailbroken).
++//
++// Everything here was measured on the device, not assumed:
++//   * framebuffer 1236x1648, 8bpp grayscale, stride 1248, fb driver hwtcon_v2 (MediaTek)
++//   * touch panel /dev/input/event1 "pt_mt", MT protocol B only, no BTN_TOUCH;
++//     raw touch coordinates are already framebuffer coordinates (calibrated by tapping four
++//     known shapes: identity, no rotation and no flips)
++//   * power button /dev/input/event0 "bd71828-pwrkey" (KEY_POWER), no hardware page keys
++//   * frontlight: /sys/class/backlight/fp9966-bl0 (white) and fp9966-bl1 (amber)
++//   * intensity also readable/settable through lipc com.lab126.powerd flIntensity (0..24),
++//     but flWarmth does not exist there -> warmth only through the amber sysfs node
++//   * battery through lipc com.lab126.powerd battLevel; no max77696-battery in /sys here
++//   * suspend: /sys/power/state accepts "mem" (and "freeze"); no state-extended
++//   * UI is the upstart job lab126; there is no /etc/init.d/framework on this firmware
++
++static QByteArray readText(const QString &path)
++{
++    QFile f(path);
++    if (!f.open(QIODevice::ReadOnly))
++        return {};
++    return f.readAll().trimmed();
++}
++
++static int readInt(const QString &path, int fallback = -1)
++{
++    bool ok = false;
++    int v = readText(path).toInt(&ok);
++    return ok ? v : fallback;
++}
++
++static bool writeText(const QString &path, const QByteArray &value)
++{
++    QFile f(path);
++    if (!f.open(QIODevice::WriteOnly))
++        return false;
++    const bool ok = f.write(value) == value.size();
++    f.close();
++    return ok;
++}
++
++// lipc-set-prop / lipc-get-prop with a bounded wait: these are cheap, but they must never hang the
++// UI thread (they talk to the Amazon framework over its own IPC).
++static QByteArray lipcGet(const QString &service, const QString &property, int timeoutMs = 300)
++{
++    QProcess p;
++    p.start(QStringLiteral("lipc-get-prop"), {service, property});
++    if (!p.waitForFinished(timeoutMs))
++        return {};
++    return p.readAllStandardOutput().trimmed();
++}
++
++static bool lipcSet(const QString &service, const QString &property, const QByteArray &value, int timeoutMs = 500)
++{
++    QProcess p;
++    p.start(QStringLiteral("lipc-set-prop"), {service, property, QString::fromLatin1(value)});
++    if (!p.waitForFinished(timeoutMs))
++        return false;
++    return p.exitCode() == 0;
++}
++
++namespace {
++
++class KindleDevice : public Device
++{
++public:
++    QSize screenSize() const override
++    {
++        // read-only open: the QPA plugin owns the framebuffer, but the geometry is free to query
++        int fd = ::open("/dev/fb0", O_RDONLY);
++        if (fd >= 0) {
++            fb_var_screeninfo vi;
++            const bool ok = ioctl(fd, FBIOGET_VSCREENINFO, &vi) == 0;
++            ::close(fd);
++            if (ok && vi.xres && vi.yres)
++                return QSize(static_cast<int>(vi.xres), static_cast<int>(vi.yres));
++        }
++        return QSize(1236, 1648);
++    }
++
++    // The platform plugin owns the panel; these go through its platform functions when present
++    // and are no-ops otherwise (e.g. under the offscreen platform in a test run).
++    void setFastRefresh(bool fast) override
++    {
++        if (auto f = reinterpret_cast<void (*)(int)>(QGuiApplication::platformFunction("kindleSetFastRefresh")))
++            f(fast ? 1 : 0);
++    }
++
++    void setDithering(bool enabled) override
++    {
++        if (auto f = reinterpret_cast<void (*)(int)>(QGuiApplication::platformFunction("kindleSetDithering")))
++            f(enabled ? 1 : 0);
++    }
++
++    bool hasTouchScreen() const override { return true; }
++    bool needsVirtualKeyboard() const override { return true; }
++
++    // MainWidget compares these with QKeyEvent::key(), so they are Qt keys, not evdev codes. The
++    // platform plugin maps the evdev KEY_POWER (code 116) of bd71828-pwrkey to KoboKey::Key_Power in
++    // its table (kobokeyhandler.cpp, einkenums.h); returning the raw 116 here never matched, so the
++    // power button did nothing and a suspended reader could not be woken by it.
++    int powerKey() const override { return Qt::Key_PowerDown; }
++    // There is no sleep cover sensor on this model; the value is the plugin's Key_SleepCover so that a
++    // cover on another Kindle (a hall sensor reporting evdev 35/59) works without another change.
++    int sleepCoverKey() const override { return Qt::Key_PowerOff + 10000; }
++
++    Frontlight frontlight() const override
++    {
++        Frontlight fl;
++        const QString white = whiteBrightnessNode();
++        if (white.isEmpty())
++            return fl;
++        fl.available = true;
++        fl.min = 0;
++        const int max = readInt(QFileInfo(white).absolutePath() + "/max_brightness", 255);
++        fl.max = max > 0 ? max : 255;
++        fl.naturalMin = 0;
++        const QString amber = amberBrightnessNode();
++        if (!amber.isEmpty()) {
++            const int amberMax = readInt(QFileInfo(amber).absolutePath() + "/max_brightness", fl.max);
++            fl.naturalMax = amberMax > 0 ? amberMax : fl.max;
++        }
++        return fl;
++    }
++
++    void setFrontlight(int light, int naturalLight) override
++    {
++        const QString white = whiteBrightnessNode();
++        if (white.isEmpty())
++            return;
++        // A fresh install has no saved frontlight level and pushes 0, which on this panel means
++        // "backlight off" - the screen goes dark and looks broken. Keep whatever the system set
++        // instead of forcing darkness on a device that is perfectly readable without the light.
++        if (light <= 0) {
++            rememberFrontlight();
++            return;
++        }
++        writeText(white, QByteArray::number(light));
++        const QString amber = amberBrightnessNode();
++        if (!amber.isEmpty())
++            writeText(amber, QByteArray::number(naturalLight));
++    }
++
++    void frontlightOff() override
++    {
++        // "off" for UMR means the light it applied, not the system's: restore what the UI had
++        const QString white = whiteBrightnessNode();
++        if (!white.isEmpty())
++            writeText(white, QByteArray::number(savedWhite < 0 ? 12 : savedWhite));
++        const QString amber = amberBrightnessNode();
++        if (!amber.isEmpty())
++            writeText(amber, QByteArray::number(savedAmber < 0 ? 0 : savedAmber));
++    }
++
++    void setCpuBoost(bool on) override
++    {
++        const QString base = QStringLiteral("/sys/devices/system/cpu/cpu0/cpufreq/");
++        const QString target = on ? base + "cpuinfo_max_freq" : base + "cpuinfo_min_freq";
++        const QByteArray value = readText(target);
++        if (!value.isEmpty())
++            writeText(base + "scaling_min_freq", value);
++    }
++
++    // every battery-ish entry under /sys/class/power_supply that has the given attribute
++    static QStringList powerSupplyNodes(const QString &attribute)
++    {
++        QStringList nodes;
++        const QDir dir(QStringLiteral("/sys/class/power_supply"));
++        for (const QString &entry : dir.entryList(QDir::Dirs | QDir::NoDotAndDotDot)) {
++            const QString node = dir.filePath(entry) + QLatin1Char('/') + attribute;
++            if (QFileInfo::exists(node))
++                nodes.append(node);
++        }
++        return nodes;
++    }
++
++    // MainWidget::timerTick() closes the app when batteryLevel() < 10 and it is not charging. The
++    // lipc source com.lab126.powerd belongs to the framework we stop on purpose, so asking lipc here
++    // returned -1, which read as "empty battery" and closed the reader about a second after start.
++    // sysfs survives the framework, so read that first, and never report an unknown level as low.
++    int batteryLevel() const override
++    {
++        for (const QString &node : powerSupplyNodes(QStringLiteral("capacity"))) {
++            bool ok = false;
++            const int level = readText(node).toInt(&ok);
++            if (ok && level >= 0 && level <= 100) {
++                qDebug() << "kindle battery:" << level << "from" << node;
++                return level;
++            }
++        }
++        const QByteArray v = lipcGet(QStringLiteral("com.lab126.powerd"), QStringLiteral("battLevel"));
++        bool ok = false;
++        const int level = v.toInt(&ok);
++        if (ok)
++            return level;
++        qDebug() << "kindle battery: unreadable, reporting 100 so the low battery guard stays quiet";
++        return 100;
++    }
++
++    bool isCharging() const override
++    {
++        for (const QString &node : powerSupplyNodes(QStringLiteral("status"))) {
++            const QByteArray status = readText(node);
++            if (status.contains("Charging") || status.contains("Full"))
++                return true;
++            if (status.contains("Discharging"))
++                return false;
++        }
++        const QByteArray v = lipcGet(QStringLiteral("com.lab126.powerd"), QStringLiteral("isCharging"));
++        return v == "1" || v.toLower() == "true";
++    }
++
++    bool suspend() override
++    {
++        // returns when the device wakes up again
++        return writeText(QStringLiteral("/sys/power/state"), "mem");
++    }
++
++    void resumed() override {}
++
++    bool standbySupported() const override { return false; }
++
++    bool setWakeAlarm(int seconds) override
++    {
++        const QString node = QStringLiteral("/sys/class/rtc/rtc0/wakealarm");
++        writeText(node, "0");
++        if (seconds <= 0)
++            return true;
++        const QString when = QStringLiteral("+%1").arg(seconds);
++        if (!writeText(node, when.toLatin1()))
++            return false;
++        return !readText(node).isEmpty();
++    }
++
++    bool standby(QString *errorString) override
++    {
++        if (errorString)
++            *errorString = QStringLiteral("kindle: standby not supported, suspend to RAM only");
++        return false;
++    }
++
++    void enableWifi() override
++    {
++        // 5.19 answers to com.lab126.cmd wirelessEnable; wifid is the older spelling
++        if (!lipcSet(QStringLiteral("com.lab126.cmd"), QStringLiteral("wirelessEnable"), "1"))
++            lipcSet(QStringLiteral("com.lab126.wifid"), QStringLiteral("enable"), "1");
++
++        // The radio takes seconds to associate and get a DHCP lease, and the caller checks for
++        // connectivity immediately after calling this. Without this wait, the first start always
++        // reports "Connected unsuccessfully" and the app bails out before the UI comes up.
++        for (int i = 0; i < 40; ++i) {
++            if (hasDefaultRoute() && testInternetConnection(1))
++                return;
++            QThread::msleep(500);
++        }
++    }
++
++    void disableWifi() override
++    {
++        if (!lipcSet(QStringLiteral("com.lab126.cmd"), QStringLiteral("wirelessEnable"), "0"))
++            lipcSet(QStringLiteral("com.lab126.wifid"), QStringLiteral("enable"), "0");
++    }
++
++    bool testInternetConnection(int timeoutSeconds) override
++    {
++        qDebug() << "kindle net: default route:" << hasDefaultRoute()
++                 << "wlan0 operstate:" << readText(QStringLiteral("/sys/class/net/wlan0/operstate"))
++                 << "carrier:" << readText(QStringLiteral("/sys/class/net/wlan0/carrier"))
++                 << "ip:" << ipv4Of(QStringLiteral("wlan0"));
++        QTcpSocket socket;
++        socket.connectToHost(QStringLiteral("1.1.1.1"), 443);
++        const bool ok = socket.waitForConnected(timeoutSeconds * 1000);
++        qDebug() << "kindle net: tcp 1.1.1.1:443 ->" << ok << socket.errorString();
++        return ok;
++    }
++
++    QString caCertificatesPath() const override
++    {
++        // UMR loads <path>/cacert.pem (NetworkManager::loadCertificates), so this must be a
++        // directory that really contains that file - the Qt prefix here has no lib/ssl_certs.
++        const QStringList candidates = {
++            QStringLiteral("/mnt/us/extensions/umr/certs"),
++            qEnvironmentVariableIsSet("QTPATH") ? qEnvironmentVariable("QTPATH") + "/lib/ssl_certs" : QString(),
++            QLibraryInfo::path(QLibraryInfo::PrefixPath) + "/lib/ssl_certs",
++            QStringLiteral("/etc/ssl/certs"),
++        };
++        for (const QString &dir : candidates) {
++            if (dir.isEmpty())
++                continue;
++            if (QFileInfo::exists(dir + "/cacert.pem"))
++                return dir;
++        }
++        return {};
++    }
++
++private:
++    void rememberFrontlight() const
++    {
++        if (savedWhite >= 0)
++            return;
++        const QString white = whiteBrightnessNode();
++        const int whiteMax = readInt(QFileInfo(white).absolutePath() + "/max_brightness", 2047);
++        savedWhite = readInt(white, 0);
++        // a previous run (or a factory state) can leave 0 here, which is "light off"; a level of 0
++        // is never something the user chose, so fall back to half brightness
++        if (savedWhite <= 0)
++            savedWhite = (whiteMax > 0 ? whiteMax : 2047) / 2;
++        const QString amber = amberBrightnessNode();
++        savedAmber = amber.isEmpty() ? -1 : readInt(amber, 0);
++        qDebug() << "kindle: system frontlight level kept at" << savedWhite << "amber" << savedAmber;
++    }
++
++    mutable int savedWhite = -1;
++    mutable int savedAmber = -1;
++    static QString ipv4Of(const QString &iface)
++    {
++        const QByteArray out = [] (const QString &cmd) {
++            QProcess p;
++            p.start(QStringLiteral("sh"), {QStringLiteral("-c"), cmd});
++            p.waitForFinished(500);
++            return p.readAllStandardOutput().trimmed();
++        }(QStringLiteral("ifconfig %1 2>/dev/null | grep 'inet addr' | head -1").arg(iface));
++        return QString::fromLatin1(out).simplified();
++    }
++
++    // /proc/net/route: a zero destination means the default gateway. The shell proves the route
++    // exists (awk finds "wlan0 0101A8C0") while an earlier version of this function reported false,
++    // so the parsing is kept deliberately blunt and the raw content is logged on failure.
++    static bool hasDefaultRoute()
++    {
++        QFile f(QStringLiteral("/proc/net/route"));
++        if (!f.open(QIODevice::ReadOnly))
++            return false;
++        const QByteArray all = f.readAll();
++        const QList<QByteArray> lines = all.split('\n');
++        static const QRegularExpression ws(QStringLiteral("\\s+"));
++        for (int i = 1; i < lines.size(); ++i) {
++            const QStringList fields =
++                QString::fromLatin1(lines.at(i)).trimmed().split(ws, Qt::SkipEmptyParts);
++            if (fields.size() >= 8 && fields.at(1) == QLatin1String("00000000"))
++                return true;
++        }
++        qDebug() << "kindle net: no default route in" << lines.size() << "lines; raw:"
++                 << all.left(300).replace('\n', '|');
++        return false;
++    }
++
++    // measured on the device; first existing node wins so other Kindle models keep working
++    static QString firstExisting(const QStringList &candidates)
++    {
++        for (const QString &c : candidates)
++            if (QFileInfo::exists(c))
++                return c;
++        return {};
++    }
++
++    static QString whiteBrightnessNode()
++    {
++        static const QString node = firstExisting({QStringLiteral("/sys/class/backlight/fp9966-bl0/brightness"),
++                                                   QStringLiteral("/sys/class/backlight/fp9967-bl0/brightness"),
++                                                   QStringLiteral("/sys/class/backlight/max77696-bl/brightness"),
++                                                   QStringLiteral("/sys/class/backlight/bl/brightness")});
++        return node;
++    }
++
++    static QString amberBrightnessNode()
++    {
++        static const QString node = firstExisting({QStringLiteral("/sys/class/backlight/fp9966-bl1/brightness"),
++                                                   QStringLiteral("/sys/class/backlight/fp9967-bl3/brightness"),
++                                                   QStringLiteral("/sys/class/backlight/lm3697-bl1/brightness")});
++        return node;
++    }
++};
++
++}  // namespace
++
++Device &Device::get()
++{
++    static KindleDevice device;
++    return device;
++}
+diff --git a/src/favoritesmanager.cpp b/src/favoritesmanager.cpp
+index a72fcc2..9e2bef7 100644
+--- a/src/favoritesmanager.cpp
++++ b/src/favoritesmanager.cpp
+@@ -85,7 +85,7 @@ void FavoritesManager::deserialize()
+     }
+ 
+     for (const auto &fav : std::as_const(favorites))
+-        entries.append({fav, {}, {}});
++        entries.append(Entry{fav, {}, {}});
+ }
+ 
+ void FavoritesManager::serialize()
+diff --git a/src/main.cpp b/src/main.cpp
+index 33bc7b5..95f5cb4 100644
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -28,6 +28,27 @@ int main(int argc, char *argv[])
+     mainwidget.show();
+     startup.lap("show");
+ 
++    // Instrumentation for the Kindle port: the app returns from exec() after ~4 s with exit code 0,
++    // which means something closed the last window or asked Qt to quit. These three signals say
++    // which of the two happened, and the event filter catches a synthetic close from the platform.
++    QObject::connect(&app, &QGuiApplication::lastWindowClosed, []() {
++        qDebug() << "[exit] lastWindowClosed";
++    });
++    QObject::connect(&app, &QCoreApplication::aboutToQuit, []() { qDebug() << "[exit] aboutToQuit"; });
++    struct CloseSpy : QObject
++    {
++        bool eventFilter(QObject *o, QEvent *e) override
++        {
++            if (e->type() == QEvent::Close)
++                qDebug() << "[exit] Close event on" << o;
++            else if (e->type() == QEvent::Destroy)
++                qDebug() << "[exit] Destroy event on" << o;
++            return QObject::eventFilter(o, e);
++        }
++    };
++    static CloseSpy spy;
++    mainwidget.installEventFilter(&spy);
++
+     startStallWatchdog(&app);
+     QTimer::singleShot(0, &app, [&startup]() { startup.lap("first events"); });
+ 
+diff --git a/src/stacktrace.cpp b/src/stacktrace.cpp
+index 0a211ca..6f6c88a 100644
+--- a/src/stacktrace.cpp
++++ b/src/stacktrace.cpp
+@@ -50,6 +50,17 @@ void setCrashCleanup(void (*cleanup)())
+     crashCleanup = cleanup;
+ }
+ 
++void printBacktrace(const char *reason)
++{
++    writeStderr("Backtrace (");
++    writeStderr(reason);
++    writeStderr("):\n");
++
++    void *frames[50];
++    const int size = backtrace(frames, 50);
++    backtrace_symbols_fd(frames, size, STDERR_FILENO);
++}
++
+ bool registerBacktraceHandlers()
+ {
+     // backtrace() loads libgcc the first time, which isn't safe in a signal handler
+diff --git a/src/stacktrace.h b/src/stacktrace.h
+index cb6b2b0..b68a398 100644
+--- a/src/stacktrace.h
++++ b/src/stacktrace.h
+@@ -7,3 +7,7 @@ bool registerBacktraceHandlers();
+ // Called by the handlers before the signal terminates the app, e.g. to undo a change to the system. It may only
+ // call async signal safe functions.
+ void setCrashCleanup(void (*cleanup)());
++
++// Prints a backtrace of the calling thread to stderr, e.g. to find out what started an action that has many
++// sources. Not signal safe: call it from ordinary code only.
++void printBacktrace(const char *reason);
+diff --git a/src/widgets/mainwidget.cpp b/src/widgets/mainwidget.cpp
+index 28475e3..2d880b1 100644
+--- a/src/widgets/mainwidget.cpp
++++ b/src/widgets/mainwidget.cpp
+@@ -1,6 +1,7 @@
+ #include "mainwidget.h"
+ 
+ #include "device.h"
++#include "stacktrace.h"
+ 
+ #include "ui_mainwidget.h"
+ #include "widgetutils.h"
+@@ -21,6 +22,9 @@ MainWidget::MainWidget(QWidget *parent)
+     ui->batteryIcon->updateIcon();
+     setupVirtualKeyboard();
+ 
++    QObject::connect(powerButtonTimer, &QTimer::timeout, this, []() {
++        qDebug() << "[close] source: power button timer expired";
++    });
+     QObject::connect(powerButtonTimer, &QTimer::timeout, this, &MainWidget::close);
+ 
+     // Dialogs
+@@ -368,14 +372,14 @@ bool MainWidget::buttonPressEvent(QKeyEvent *event)
+ 
+     if (event->key() == Device::get().powerKey())
+     {
+-        qDebug() << "Powerkey press";
++        qDebug() << "[close] power key press - 2 s timer armed";
+         powerButtonTimer->start(2000);
+ 
+         return true;
+     }
+     else if (event->key() == Device::get().sleepCoverKey())
+     {
+-        qDebug() << "Sleepcover closed";
++        qDebug() << "[close] sleep cover key received";
+         core->suspendManager->suspend();
+ 
+         return true;
+@@ -388,7 +392,10 @@ void MainWidget::timerTick()
+ {
+     // low battery guard
+     if (Device::get().batteryLevel() < 10 && !Device::get().isCharging())
++    {
++        qDebug() << "[close] source: low battery guard, level" << Device::get().batteryLevel();
+         close();
++    }
+ 
+     ui->batteryIcon->updateIcon();
+     ui->mangaReaderWidget->updateMenuBar();
+@@ -491,6 +498,7 @@ void MainWidget::on_pushButtonFavorites_clicked()
+ 
+ void MainWidget::on_pushButtonClose_clicked()
+ {
++    qDebug() << "[close] source: close button (or reader closeApp)";
+     close();
+ }
+ 
+@@ -503,6 +511,17 @@ void MainWidget::resizeEvent(QResizeEvent *event)
+     updatePageSize();
+ }
+ 
++// Every close path of the app logs a line of its own; this covers a close that Qt or the platform started, which
++// none of them explains. UMR_DEBUG_CLOSE=1 makes the backtrace name the originator (on the Kindle the lines end
++// up in umr.log, see server-files/run-umr.sh).
++void MainWidget::closeEvent(QCloseEvent *event)
++{
++    if (qEnvironmentVariableIsSet("UMR_DEBUG_CLOSE"))
++        printBacktrace("MainWidget::closeEvent");
++
++    QWidget::closeEvent(event);
++}
++
+ // The pages are rendered for the screen (in device pixels) when they are downloaded.
+ void MainWidget::updatePageSize()
+ {
+@@ -666,6 +685,7 @@ void MainWidget::menuDialogButtonPressed(MenuButton button)
+     switch (button)
+     {
+         case ExitButton:
++            qDebug() << "[close] source: menu exit button";
+             close();
+             break;
+         case SettingsButton:
+diff --git a/src/widgets/mainwidget.h b/src/widgets/mainwidget.h
+index 302e694..bd0647e 100644
+--- a/src/widgets/mainwidget.h
++++ b/src/widgets/mainwidget.h
+@@ -61,6 +61,7 @@ private slots:
+ 
+ protected:
+     void resizeEvent(QResizeEvent *event) override;
++    void closeEvent(QCloseEvent *event) override;
+     bool eventFilter(QObject *obj, QEvent *event) override;
+     void showEvent(QShowEvent *event) override;
+     bool event(QEvent *event) override;
+-- 
+2.34.1
+

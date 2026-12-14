@@ -1,0 +1,6 @@
+{
+	"items": [
+		{"name": "1. Probe hardware -> probe.log", "priority": 1, "action": "bin/run.sh"},
+		{"name": "3. Shape tap test -> TAP 4 SHAPES", "priority": 2, "action": "bin/gate4.sh"}
+	]
+}
