@@ -1,0 +1,811 @@
+From 498fb3c5bd8b28e2dee0068c40fe59e5980c5aa3 Mon Sep 17 00:00:00 2001
+From: yudilee <yudi@hartonomotor-group.com>
+Date: Mon, 14 Dec 2026 14:29:40 +0700
+Subject: [PATCH] Page gamma, all-sources search, chapter read/download marks,
+ refresh button, reader footer
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+- Page gamma (-10..10, 2^(v/10)) in the settings dialog, applied as a LUT in MangaImageWidget; the
+  render is cached per image and value so dragging a page doesn't redo it, and changing the slider
+  repaints the current page immediately.
+- Browse gets an 'All' entry at the head of the source strip: the filter then runs over every
+  downloaded catalog at once and shows 'Title · Source'; a result switches to its source and opens
+  it. Pagination now counts the model rows, so it works for the merged list too.
+- Chapter list: read chapters are grey and unread ones bold (from the reading progress, only when a
+  progress file exists), and chapters whose pages are all on disk get a check mark (one listing of
+  the images directory, compared with the loaded page count).
+- A refresh button in the manga info header updates the chapters and the cover on demand.
+- An optional one line status footer in the reader (Ch. x/y · page x/y · time · battery), overlaid
+  on the bottom of the page and shown while the bars are hidden; off by default.
+---
+ src/settings.cpp                  |  8 ++-
+ src/settings.h                    |  4 ++
+ src/widgets/homewidget.cpp        | 97 ++++++++++++++++++++++++++++++-
+ src/widgets/homewidget.h          | 12 ++++
+ src/widgets/mainwidget.cpp        | 10 ++++
+ src/widgets/mangaimagewidget.cpp  | 50 ++++++++++++++--
+ src/widgets/mangaimagewidget.h    |  7 +++
+ src/widgets/mangainfowidget.cpp   | 53 ++++++++++++++---
+ src/widgets/mangainfowidget.h     |  2 +
+ src/widgets/mangainfowidget.ui    | 19 ++++++
+ src/widgets/mangareaderwidget.cpp | 54 +++++++++++++++++
+ src/widgets/mangareaderwidget.h   | 10 ++++
+ src/widgets/settingsdialog.cpp    | 23 ++++++++
+ src/widgets/settingsdialog.h      |  2 +
+ src/widgets/settingsdialog.ui     | 47 +++++++++++++++
+ 15 files changed, 382 insertions(+), 16 deletions(-)
+
+diff --git a/src/settings.cpp b/src/settings.cpp
+index 1241192..1ed4fc7 100644
+--- a/src/settings.cpp
++++ b/src/settings.cpp
+@@ -16,6 +16,8 @@ void Settings::resetToDefaults()
+     lightValue = 0;
+     comflightValue = 0;
+     flashCadence = 4;
++    pageGamma = 0;
++    readerFooter = false;
+     hideErrorMessages = false;
+     tabAdvance = Right;
+     swipeAdvance = Left;
+@@ -82,7 +84,7 @@ QDataStream &operator<<(QDataStream &str, const Settings &m)
+     str << m.lightValue << m.comflightValue << m.hideErrorMessages << m.tabAdvance << m.swipeAdvance
+         << m.buttonAdvance << m.mangaOrder << m.doublePageMode << m.trimPages << m.manhwaMode
+         << m.enabledMangaSources << m.ditheringMode << m.standbyWhenIdle << m.sourcesRepository
+-        << m.flashCadence;
++        << m.flashCadence << m.pageGamma << m.readerFooter;
+ 
+     return str;
+ }
+@@ -99,6 +101,10 @@ QDataStream &operator>>(QDataStream &str, Settings &m)
+         str >> m.sourcesRepository;
+     if (!str.atEnd())
+         str >> m.flashCadence;
++    if (!str.atEnd())
++        str >> m.pageGamma;
++    if (!str.atEnd())
++        str >> m.readerFooter;
+ 
+     return str;
+ }
+diff --git a/src/settings.h b/src/settings.h
+index 9dfc8cc..3d5709f 100644
+--- a/src/settings.h
++++ b/src/settings.h
+@@ -37,6 +37,10 @@ public:
+     bool standbyWhenIdle;
+     // page sized partial refreshes between two flashing ones (the Kindle plugin's ghosting cadence)
+     int flashCadence;
++    // -10..10, applied as a gamma of 2^(value/10) to the pages (washed out scans)
++    int pageGamma;
++    // the one line status strip at the bottom of the reader
++    bool readerFooter;
+ 
+     // by the name of the source, the ones that aren't in it are enabled (see SourceRegistry)
+     QMap<QString, bool> enabledMangaSources;
+diff --git a/src/widgets/homewidget.cpp b/src/widgets/homewidget.cpp
+index 6926470..20aa60a 100644
+--- a/src/widgets/homewidget.cpp
++++ b/src/widgets/homewidget.cpp
+@@ -87,6 +87,13 @@ void HomeWidget::updateSourcesList()
+     auto model = dynamic_cast<QStandardItemModel *>(ui->listViewSources->model());
+     model->clear();
+ 
++    auto allItem = new QStandardItem(QIcon(QStringLiteral(":/images/icons/ultimatemangareader.png"))
++                                         .pixmap(SIZES.mangasourceIconSize),
++                                     QStringLiteral("All"));
++    allItem->setData(allSourcesKey());
++    allItem->setSizeHint(QSize(SIZES.mangasourceItemWidth + 24, SIZES.mangasourceItemHeight + 4));
++    model->appendRow(allItem);
++
+     for (const auto &name : sources->enabledNames())
+     {
+         auto source = sources->source(name);
+@@ -132,7 +139,20 @@ void HomeWidget::adjustSourcesHeight()
+ 
+ void HomeWidget::on_listViewSources_clicked(const QModelIndex &index)
+ {
+-    emit mangaSourceClicked(index.data(Qt::UserRole + 1).toString());
++    const QString name = index.data(Qt::UserRole + 1).toString();
++    if (name == allSourcesKey())
++    {
++        // not a real source: the local catalogs are searched together
++        currentSourceChanged(allSourcesKey());
++        return;
++    }
++
++    // coming back from the merged list: the registry's current source may be this one already, and
++    // then it wouldn't emit currentChanged
++    if (currentSource == allSourcesKey())
++        currentSourceChanged(name);
++
++    emit mangaSourceClicked(name);
+ }
+ 
+ void HomeWidget::currentSourceChanged(const QString &source)
+@@ -170,6 +190,12 @@ void HomeWidget::on_pushButtonFilter_clicked()
+     if (currentSource.isEmpty())
+         return;
+ 
++    if (currentSource == allSourcesKey())
++    {
++        rebuildAllSources(ui->lineEditFilter->text());
++        return;
++    }
++
+     QString ss = ui->lineEditFilter->text();
+ 
+     filteredMangaUrls.clear();
+@@ -205,10 +231,66 @@ void HomeWidget::on_pushButtonFilterClear_clicked()
+     refreshMangaListView();
+ }
+ 
++void HomeWidget::rebuildAllSources(const QString &filter)
++{
++    allSourcesEntries.clear();
++    QStringList titles;
++
++    for (const auto &name : sources->enabledNames())
++    {
++        auto source = sources->source(name);
++        if (!source)
++            continue;
++
++        const MangaList &list = mangaLists->list(name);
++        for (int i = 0; i < list.titles.size(); i++)
++        {
++            const QString &title = list.titles[i];
++            if (!filter.isEmpty() && !title.contains(filter, Qt::CaseInsensitive))
++                continue;
++
++            QString url = list.urls[i];
++            // the lists keep the urls without the base (they have megabytes)
++            if (!list.absoluteUrls)
++                url.prepend(source->baseUrl);
++
++            allSourcesEntries.append({name, url, title});
++            titles.append(QStringLiteral("%1 · %2").arg(title, name));
++        }
++    }
++
++    filteractive = !filter.isEmpty();
++    ui->framePagination->hide();
++
++    if (titles.isEmpty())
++    {
++        ui->listViewMangas->hide();
++        ui->frameEmptyState->show();
++        ui->labelEmptyTitle->setText(filter.isEmpty() ? QStringLiteral("No catalogs downloaded yet")
++                                                       : QStringLiteral("Nothing matches your search"));
++        ui->labelEmptySubtitle->setText(QStringLiteral("Updates tab → Update Manga Lists"));
++        return;
++    }
++
++    ui->frameEmptyState->hide();
++    ui->listViewMangas->show();
++
++    auto model = dynamic_cast<QStringListModel *>(ui->listViewMangas->model());
++    model->setStringList(titles);
++    ui->listViewMangas->verticalScrollBar()->setValue(0);
++    updatePagination();
++}
++
+ void HomeWidget::refreshMangaListView()
+ {
+     auto model = dynamic_cast<QStringListModel *>(ui->listViewMangas->model());
+ 
++    if (currentSource == allSourcesKey())
++    {
++        rebuildAllSources(ui->lineEditFilter->text());
++        return;
++    }
++
+     if (currentSource.isEmpty())
+     {
+         model->setStringList({});
+@@ -267,7 +349,7 @@ void HomeWidget::on_pushButtonNextPage_clicked()
+ 
+ void HomeWidget::updatePagination()
+ {
+-    const int count = filteractive ? filteredMangaTitles.size() : currentList().titles.size();
++    const int count = ui->listViewMangas->model() ? ui->listViewMangas->model()->rowCount() : 0;
+     if (count <= 0 || ui->listViewMangas->isHidden())
+     {
+         ui->framePagination->hide();
+@@ -287,6 +369,17 @@ void HomeWidget::updatePagination()
+ 
+ void HomeWidget::on_listViewMangas_clicked(const QModelIndex &index)
+ {
++    if (currentSource == allSourcesKey())
++    {
++        const int entryIndex = index.row();
++        if (entryIndex < 0 || entryIndex >= allSourcesEntries.size())
++            return;
++        const AllSourcesEntry entry = allSourcesEntries[entryIndex];
++        emit mangaSourceClicked(entry.source);
++        emit mangaClicked(entry.url, entry.title);
++        return;
++    }
++
+     int idx = index.row();
+     auto source = sources->source(currentSource);
+     if (!source || idx < 0 || idx >= (filteractive ? filteredMangaUrls.size() : currentList().urls.size()))
+diff --git a/src/widgets/homewidget.h b/src/widgets/homewidget.h
+index 2408be3..09fdb55 100644
+--- a/src/widgets/homewidget.h
++++ b/src/widgets/homewidget.h
+@@ -26,6 +26,9 @@ public:
+ 
+     // the lists of the sources, before a source is shown
+     void setMangaLists(MangaListStore *lists) { mangaLists = lists; }
++
++    // The "All sources" entry of the strip: the filter runs over every downloaded catalog at once.
++    static QString allSourcesKey() { return QStringLiteral("*all*"); }
+     // The enabled ones are shown, with the list of the current one.
+     void setSources(SourceRegistry *sources);
+     // e.g. updated: the list is shown again if it is the one of the current source
+@@ -74,4 +77,13 @@ private:
+     void updateMangaSourceSelection();
+     void adjustSourcesHeight();
+     void updatePagination();
++    void rebuildAllSources(const QString &filter);
++
++    struct AllSourcesEntry
++    {
++        QString source;
++        QString url;
++        QString title;
++    };
++    QVector<AllSourcesEntry> allSourcesEntries;
+ };
+diff --git a/src/widgets/mainwidget.cpp b/src/widgets/mainwidget.cpp
+index 40a8d66..2838144 100644
+--- a/src/widgets/mainwidget.cpp
++++ b/src/widgets/mainwidget.cpp
+@@ -207,6 +207,13 @@ MainWidget::MainWidget(QWidget *parent)
+     QObject::connect(ui->mangaInfoWidget, &MangaInfoWidget::readMangaContinueClicked, this,
+                      [this]() { setWidgetTab(MangaReaderTab); });
+ 
++    QObject::connect(ui->mangaInfoWidget, &MangaInfoWidget::refreshRequested, this,
++                     [this](QSharedPointer<MangaInfo> info)
++                     {
++                         if (info)
++                             core->repository->updateInfo(info);
++                     });
++
+     QObject::connect(ui->mangaInfoWidget, &MangaInfoWidget::downloadMangaClicked, this,
+                      [this]()
+                      {
+@@ -268,6 +275,9 @@ MainWidget::MainWidget(QWidget *parent)
+     QObject::connect(settingsDialog, &SettingsDialog::flashCadenceChanged, this,
+                      [this]() { Device::get().setFlashCadence(core->settings.flashCadence); });
+ 
++    QObject::connect(settingsDialog, &SettingsDialog::readerOptionsChanged, this,
++                     [this]() { ui->mangaReaderWidget->applyReaderOptions(); });
++
+     // after the settings dialog is gone
+     QObject::connect(settingsDialog, &SettingsDialog::sourcesRepositoryEditRequested, this,
+                      &MainWidget::editSourcesRepository, Qt::QueuedConnection);
+diff --git a/src/widgets/mangaimagewidget.cpp b/src/widgets/mangaimagewidget.cpp
+index 4756da2..d815704 100644
+--- a/src/widgets/mangaimagewidget.cpp
++++ b/src/widgets/mangaimagewidget.cpp
+@@ -1,5 +1,7 @@
+ #include "mangaimagewidget.h"
+ 
++#include <cmath>
++
+ #include <QMouseEvent>
+ #include <QPainter>
+ 
+@@ -34,6 +36,16 @@ void MangaImageWidget::clearImage()
+     update();
+ }
+ 
++void MangaImageWidget::setGamma(int value)
++{
++    const int clamped = qBound(-10, value, 10);
++    if (gamma == clamped)
++        return;
++    gamma = clamped;
++    gammaSource.clear();
++    update();
++}
++
+ void MangaImageWidget::setVOffset(int y)
+ {
+     if (!image || image.isNull())
+@@ -97,6 +109,32 @@ void MangaImageWidget::paintEvent(QPaintEvent *)
+         }
+     }
+ 
++    // Washed out scans: a gamma LUT over the page. It is redone only when the image or the value
++    // changes, so dragging a page (which repaints it over and over) stays cheap.
++    QImage *drawImage = img.get();
++    if (gamma != 0 && img)
++    {
++        if (gammaSource != img || gammaApplied != gamma)
++        {
++            const double exponent = std::pow(2.0, gamma / 10.0);
++            uchar lut[256];
++            for (int i = 0; i < 256; i++)
++                lut[i] = static_cast<uchar>(std::lround(255.0 * std::pow(i / 255.0, exponent)));
++            QImage rendered = img->convertToFormat(QImage::Format_Grayscale8);
++            for (int y = 0; y < rendered.height(); y++)
++            {
++                uchar *line = rendered.scanLine(y);
++                for (int x = 0; x < rendered.width(); x++)
++                    line[x] = lut[line[x]];
++            }
++            gammaImage = rendered;
++            gammaSource = img;
++            gammaApplied = gamma;
++        }
++        if (!gammaImage.isNull())
++            drawImage = &gammaImage;
++    }
++
+     // The pages are already rendered at screen resolution, so they are placed in device pixels.
+     // Cancelling the high dpi scaling of the painter lets the raster engine blit the image instead of
+     // resampling every pixel through its generic (and for a fractional scale lossy) transform path.
+@@ -104,7 +142,7 @@ void MangaImageWidget::paintEvent(QPaintEvent *)
+     const QSize device(qRound(this->width() * pixelRatio), qRound(this->height() * pixelRatio));
+ 
+     bool tall = false;
+-    const QSize size = displaySize(*img, device, &tall);
++    const QSize size = displaySize(*drawImage, device, &tall);
+ 
+     int x = (device.width() - size.width()) / 2;
+     int y = tall ? -qRound(vOffset * pixelRatio) : (device.height() - size.height()) / 2;
+@@ -113,19 +151,19 @@ void MangaImageWidget::paintEvent(QPaintEvent *)
+ 
+     // the rest around the page (all of it under an image with transparency, e.g. the error image)
+     const QRect page(QPoint(x, y), size);
+-    const QRegion around = img->hasAlphaChannel() ? QRegion(QRect(QPoint(0, 0), device))
+-                                                  : QRegion(QRect(QPoint(0, 0), device)) - page;
++    const QRegion around = drawImage->hasAlphaChannel() ? QRegion(QRect(QPoint(0, 0), device))
++                                                       : QRegion(QRect(QPoint(0, 0), device)) - page;
+     for (const QRect &rect : around)
+         painter.fillRect(rect, Qt::white);
+ 
+-    if (size == img->size())
++    if (size == drawImage->size())
+     {
+-        painter.drawImage(QPoint(x, y), *img);
++        painter.drawImage(QPoint(x, y), *drawImage);
+     }
+     else
+     {
+         painter.setRenderHint(QPainter::SmoothPixmapTransform);
+-        painter.drawImage(QRect(QPoint(x, y), size), *img);
++        painter.drawImage(QRect(QPoint(x, y), size), *drawImage);
+     }
+ }
+ 
+diff --git a/src/widgets/mangaimagewidget.h b/src/widgets/mangaimagewidget.h
+index 4af4a6f..afb1b2b 100644
+--- a/src/widgets/mangaimagewidget.h
++++ b/src/widgets/mangaimagewidget.h
+@@ -15,6 +15,8 @@ public:
+     void clearImage();
+     void showErrorImage();
+     void setVOffset(int y);
++    // -10..10, applied as a gamma of 2^(value/10) to the page (the settings dialog sets it)
++    void setGamma(int value);
+ 
+ protected:
+     virtual void paintEvent(QPaintEvent *) override;
+@@ -31,4 +33,9 @@ private:
+     bool showError;
+     QSharedPointer<QImage> image;
+     QSharedPointer<QImage> errorImage;
++    int gamma = 0;
++    // the gamma render of `image`, kept so dragging a page doesn't redo the whole page every paint
++    QSharedPointer<QImage> gammaSource;
++    int gammaApplied = 0;
++    QImage gammaImage;
+ };
+diff --git a/src/widgets/mangainfowidget.cpp b/src/widgets/mangainfowidget.cpp
+index 13dfe36..382ee73 100644
+--- a/src/widgets/mangainfowidget.cpp
++++ b/src/widgets/mangainfowidget.cpp
+@@ -1,10 +1,16 @@
+ #include "mangainfowidget.h"
+ 
++#include <QDir>
++#include <QHash>
+ #include <QResizeEvent>
+ #include <QScrollBar>
++#include <QStandardItem>
++#include <QStandardItemModel>
+ #include <QStringListModel>
+ 
+ #include "imageprocessingnative.h"
++#include "readingprogress.h"
++#include "staticsettings.h"
+ #include "ui_mangainfowidget.h"
+ #include "widgetutils.h"
+ 
+@@ -26,6 +32,15 @@ void MangaInfoWidget::adjustUI()
+     ui->pushButtonReadFirst->setProperty("type", "pager");
+     ui->pushButtonReadLatest->setProperty("type", "pager");
+     ui->pushButtonToggleSummary->setProperty("type", "borderless");
++    ui->toolButtonRefresh->setProperty("type", "borderless");
++    ui->toolButtonRefresh->setFixedSize(SIZES.buttonSizeToggleFavorite, SIZES.buttonSizeToggleFavorite);
++    ui->toolButtonRefresh->setStyleSheet(QStringLiteral("font-size: 13pt; font-weight: bold;"));
++    QObject::connect(ui->toolButtonRefresh, &QToolButton::clicked, this,
++                     [this]()
++                     {
++                         if (currentmanga)
++                             emit refreshRequested(currentmanga);
++                     });
+     ui->pushButtonChapterPrev->setProperty("type", "pager");
+     ui->pushButtonChapterNext->setProperty("type", "pager");
+ 
+@@ -149,13 +164,37 @@ void MangaInfoWidget::updateCover()
+ 
+ void MangaInfoWidget::updateInfos()
+ {
+-    QStringList list;
+-
+-    for (int i = 0; i < currentmanga->chapters.size(); i++)
+-        list.insert(0, QString("%1: %2").arg(i + 1).arg(currentmanga->chapters[i].chapterTitle));
+-
+-    QStringListModel *model = new QStringListModel(this);
+-    model->setStringList(list);
++    // Read chapters are grey and unread ones are bold (Mihon's cue), and a chapter whose pages are
++    // all on disk gets a check mark. The page files are named <hash of the chapter url>_<n>.jpg, so
++    // one listing of the images directory tells which chapters have pages.
++    ReadingProgress progress(currentmanga->sourceName, currentmanga->url);
++    // without a progress file every chapter counts as unread (the default index would say chapter 0)
++    const bool hasProgress = progress.deserialize(currentmanga->sourceName, currentmanga->url);
++    QHash<QString, int> pagesOnDisk;
++    const QDir imagesDir(CONF.mangaimagesdir(currentmanga->sourceName, currentmanga->url));
++    for (const QString &file : imagesDir.entryList(QDir::Files))
++        pagesOnDisk[file.section('_', 0, 0)]++;
++
++    auto *model = new QStandardItemModel(this);
++    for (int i = currentmanga->chapters.size() - 1; i >= 0; i--)
++    {
++        const auto &chapter = currentmanga->chapters[i];
++        const bool read = hasProgress && i <= progress.index.chapter;
++
++        const QString hash = CONF.pagefilename(chapter.chapterUrl, 0).section('_', 0, 0);
++        const bool downloaded = chapter.pagesLoaded && !chapter.pages.isEmpty() &&
++                                pagesOnDisk.value(hash) >= chapter.pages.count();
++
++        auto *item = new QStandardItem(QStringLiteral("%1%2: %3")
++                                           .arg(downloaded ? QStringLiteral("✓ ") : QString())
++                                           .arg(i + 1)
++                                           .arg(chapter.chapterTitle));
++        QFont font = item->font();
++        font.setBold(!read);
++        item->setFont(font);
++        item->setForeground(read ? QColor(120, 120, 120) : QColor(Qt::black));
++        model->appendRow(item);
++    }
+ 
+     if (ui->listViewChapters->model() != nullptr)
+         ui->listViewChapters->model()->deleteLater();
+diff --git a/src/widgets/mangainfowidget.h b/src/widgets/mangainfowidget.h
+index 8fc0526..4dcd331 100644
+--- a/src/widgets/mangainfowidget.h
++++ b/src/widgets/mangainfowidget.h
+@@ -29,6 +29,8 @@ signals:
+     void readMangaClicked(const MangaIndex &index);
+     void readMangaContinueClicked();
+     void downloadMangaClicked();
++    // the refresh button in the header: update the chapters and the cover
++    void refreshRequested(QSharedPointer<MangaInfo> manga);
+ 
+ public slots:
+     void updateManga(bool newchapters);
+diff --git a/src/widgets/mangainfowidget.ui b/src/widgets/mangainfowidget.ui
+index 5337208..be01830 100644
+--- a/src/widgets/mangainfowidget.ui
++++ b/src/widgets/mangainfowidget.ui
+@@ -137,6 +137,25 @@
+        </property>
+       </widget>
+      </item>
++     <item>
++      <widget class="QToolButton" name="toolButtonRefresh">
++       <property name="minimumSize">
++        <size>
++         <width>40</width>
++         <height>40</height>
++        </size>
++       </property>
++       <property name="focusPolicy">
++        <enum>Qt::NoFocus</enum>
++       </property>
++       <property name="text">
++        <string>↻</string>
++       </property>
++       <property name="toolTip">
++        <string>Update the chapters and the cover</string>
++       </property>
++      </widget>
++     </item>
+     </layout>
+    </item>
+    <item>
+diff --git a/src/widgets/mangareaderwidget.cpp b/src/widgets/mangareaderwidget.cpp
+index 6004b73..2f71728 100644
+--- a/src/widgets/mangareaderwidget.cpp
++++ b/src/widgets/mangareaderwidget.cpp
+@@ -59,6 +59,14 @@ MangaReaderWidget::MangaReaderWidget(QWidget *parent)
+     ui->setupUi(this);
+     adjustUI();
+ 
++    // The minimal status strip (settings->readerFooter): it overlays the bottom of the page instead of
++    // taking space away from it, and only shows while the bars are hidden.
++    footerLabel = new QLabel(this);
++    footerLabel->setObjectName(QStringLiteral("readerFooter"));
++    footerLabel->setAlignment(Qt::AlignCenter);
++    footerLabel->setStyleSheet(QStringLiteral("background: white; color: black; font-size: 7pt; padding: 0px 6px;"));
++    footerLabel->hide();
++
+     setAttribute(Qt::WA_AcceptTouchEvents, true);
+ 
+     ui->readerFrontLightBar->setVisible(false);
+@@ -248,6 +256,15 @@ void MangaReaderWidget::updateCurrentIndex(const ReadingProgress &progress)
+     // the neighbours of the previous page, the new ones are queued after the turn (the page itself can show
+     // up later than that when it has to be downloaded first)
+     prefetchQueue.clear();
++
++    footerText = QStringLiteral("Ch. %1/%2 · %3/%4 · %5 · %6%")
++                     .arg(progress.index.chapter + 1)
++                     .arg(progress.numChapters)
++                     .arg(progress.index.page + 1)
++                     .arg(progress.numPages)
++                     .arg(QTime::currentTime().toString(QStringLiteral("HH:mm")))
++                     .arg(Device::get().batteryLevel());
++    updateFooter();
+ }
+ 
+ void MangaReaderWidget::on_pushButtonReaderHome_clicked()
+@@ -414,6 +431,42 @@ void MangaReaderWidget::clearCache()
+ void MangaReaderWidget::setSettings(Settings *settings)
+ {
+     this->settings = settings;
++    applyReaderOptions();
++}
++
++void MangaReaderWidget::applyReaderOptions()
++{
++    if (!settings)
++        return;
++
++    ui->mangaImageWidget->setGamma(settings->pageGamma);
++    updateFooter();
++}
++
++void MangaReaderWidget::updateFooter()
++{
++    if (!footerLabel)
++        return;
++
++    const bool visible = settings && settings->readerFooter && !ui->readerNavigationBar->isVisible() &&
++                         !footerText.isEmpty();
++    if (!visible)
++    {
++        footerLabel->hide();
++        return;
++    }
++
++    footerLabel->setText(footerText);
++    const int height = qMax(20, SIZES.buttonSize / 3);
++    footerLabel->setGeometry(0, this->height() - height, this->width(), height);
++    footerLabel->raise();
++    footerLabel->show();
++}
++
++void MangaReaderWidget::resizeEvent(QResizeEvent *event)
++{
++    QWidget::resizeEvent(event);
++    updateFooter();
+ }
+ 
+ void MangaReaderWidget::setFrontLightPanelState(int lightmin, int lightmax, int light, int comflightmin,
+@@ -477,6 +530,7 @@ void MangaReaderWidget::showMenuBar(bool show)
+     {
+         ui->readerFrontLightBar->setVisible(false);
+         ui->readerNavigationBar->setVisible(false);
++        updateFooter();
+     }
+     else if (show && !ui->readerNavigationBar->isVisible())
+     {
+diff --git a/src/widgets/mangareaderwidget.h b/src/widgets/mangareaderwidget.h
+index dd98c48..453c4d1 100644
+--- a/src/widgets/mangareaderwidget.h
++++ b/src/widgets/mangareaderwidget.h
+@@ -15,6 +15,8 @@
+ #include "sizes.h"
+ #include "utils.h"
+ 
++class QLabel;
++
+ namespace Ui
+ {
+ class MangaReaderWidget;
+@@ -40,6 +42,8 @@ public:
+     bool addImageToCache(const QString &path, QSharedPointer<QImage> img);
+     void updateMenuBar();
+     void setSettings(Settings *settings);
++    // gamma and the status footer, from the settings (called again when they change)
++    void applyReaderOptions();
+     QDialog *gotoDialog() const { return gotodialog; }
+ 
+     void clearCache();
+@@ -65,6 +69,7 @@ private slots:
+     void gotoDialogAccepted();
+ 
+ protected:
++    void resizeEvent(QResizeEvent *event) override;
+     bool event(QEvent *event) override;
+ 
+ private:
+@@ -94,6 +99,11 @@ private:
+ 
+     Settings *settings;
+ 
++    // The one line status strip at the bottom of the page (settings->readerFooter).
++    QLabel *footerLabel = nullptr;
++    QString footerText;
++    void updateFooter();
++
+     void adjustUI();
+ 
+     int searchCache(const QString &path) const;
+diff --git a/src/widgets/settingsdialog.cpp b/src/widgets/settingsdialog.cpp
+index 6bf2529..114cd5f 100644
+--- a/src/widgets/settingsdialog.cpp
++++ b/src/widgets/settingsdialog.cpp
+@@ -1,5 +1,7 @@
+ #include "settingsdialog.h"
+ 
++#include <cmath>
++
+ #include <QScrollBar>
+ 
+ #include "sourcechecklist.h"
+@@ -41,6 +43,9 @@ void SettingsDialog::adjustUI()
+     ui->pushButtonOk->setFixedHeight(SIZES.buttonSize + 10);
+     ui->pushButtonSourcesRepository->setFixedHeight(SIZES.buttonSize + 6);
+     activateScroller(ui->scrollArea);
++
++    QObject::connect(ui->horizontalSliderGamma, &QSlider::valueChanged, this,
++                     [this](int value) { ui->labelGammaValue->setText(gammaText(value)); });
+ }
+ 
+ void SettingsDialog::open()
+@@ -84,6 +89,10 @@ void SettingsDialog::resetUI()
+             cadenceIndex = i;
+     ui->comboBoxFlashCadence->setCurrentIndex(cadenceIndex);
+ 
++    ui->horizontalSliderGamma->setValue(qBound(-10, settings->pageGamma, 10));
++    ui->labelGammaValue->setText(gammaText(ui->horizontalSliderGamma->value()));
++    ui->checkBoxReaderFooter->setChecked(settings->readerFooter);
++
+     // a url has no spaces where it could wrap
+     auto repository = settings->sourcesRepositoryUrl().replace("/", "/\u200B");
+     ui->labelSourcesRepository->setText(settings->sourcesRepository.isEmpty() ? repository + " (default)"
+@@ -92,6 +101,15 @@ void SettingsDialog::resetUI()
+     internalChange = false;
+ }
+ 
++// "Neutral", "Darker 1.4x" ...: the slider step is a tenth of a stop
++QString SettingsDialog::gammaText(int value)
++{
++    if (value == 0)
++        return QStringLiteral("neutral");
++    const double gamma = std::pow(2.0, value / 10.0);
++    return QStringLiteral("%1%2 (%3x)").arg(value > 0 ? "+" : "").arg(value).arg(gamma, 0, 'f', 2);
++}
++
+ void SettingsDialog::updateSettings()
+ {
+     if (internalChange)
+@@ -115,6 +133,9 @@ void SettingsDialog::updateSettings()
+     settings->swipeAdvance = static_cast<AdvancePageGestureDirection>(ui->comboBoxSwipe->currentIndex());
+     settings->buttonAdvance = static_cast<AdvancePageHWButton>(ui->comboBoxHWButton->currentIndex());
+ 
++    settings->pageGamma = qBound(-10, ui->horizontalSliderGamma->value(), 10);
++    settings->readerFooter = ui->checkBoxReaderFooter->isChecked();
++
+     const int cadences[] = {2, 4, 8, 16};
+     const int oldFlashCadence = settings->flashCadence;
+     settings->flashCadence = cadences[qBound(0, ui->comboBoxFlashCadence->currentIndex(), 3)];
+@@ -122,6 +143,8 @@ void SettingsDialog::updateSettings()
+     if (oldFlashCadence != settings->flashCadence)
+         emit flashCadenceChanged();
+ 
++    emit readerOptionsChanged();
++
+     auto oldMangaOrder = settings->mangaOrder;
+     settings->mangaOrder = static_cast<MangaOrderMethod>(ui->comboBoxMangaOrder->currentIndex());
+ 
+diff --git a/src/widgets/settingsdialog.h b/src/widgets/settingsdialog.h
+index 074882d..3ea9fbd 100644
+--- a/src/widgets/settingsdialog.h
++++ b/src/widgets/settingsdialog.h
+@@ -29,6 +29,7 @@ signals:
+     void mangaOrderMethodChanged();
+     void ditheringMethodChanged();
+     void flashCadenceChanged();
++    void readerOptionsChanged();
+     // the dialog closed for it
+     void sourcesRepositoryEditRequested();
+ 
+@@ -43,6 +44,7 @@ private:
+ 
+     void resetUI();
+     void adjustUI();
++    static QString gammaText(int value);
+ 
+     void updateSettings();
+ };
+diff --git a/src/widgets/settingsdialog.ui b/src/widgets/settingsdialog.ui
+index a58e843..090e2ad 100644
+--- a/src/widgets/settingsdialog.ui
++++ b/src/widgets/settingsdialog.ui
+@@ -340,6 +340,53 @@ very long pages (requires clear cache)</string>
+          </item>
+         </layout>
+        </item>
++       <item>
++        <layout class="QHBoxLayout" name="horizontalLayoutGamma">
++         <item>
++          <widget class="QLabel" name="labelGamma">
++           <property name="text">
++            <string>Page gamma:</string>
++           </property>
++          </widget>
++         </item>
++         <item>
++          <widget class="QSlider" name="horizontalSliderGamma">
++           <property name="minimum">
++            <number>-10</number>
++           </property>
++           <property name="maximum">
++            <number>10</number>
++           </property>
++           <property name="pageStep">
++            <number>2</number>
++           </property>
++           <property name="orientation">
++            <enum>Qt::Horizontal</enum>
++           </property>
++          </widget>
++         </item>
++         <item>
++          <widget class="QLabel" name="labelGammaValue">
++           <property name="minimumSize">
++            <size>
++             <width>110</width>
++             <height>0</height>
++            </size>
++           </property>
++           <property name="text">
++            <string>neutral</string>
++           </property>
++          </widget>
++         </item>
++        </layout>
++       </item>
++       <item>
++        <widget class="QCheckBox" name="checkBoxReaderFooter">
++         <property name="text">
++          <string>Status footer while reading</string>
++         </property>
++        </widget>
++       </item>
+        <item>
+         <layout class="QHBoxLayout" name="horizontalLayout_3">
+          <item>
+-- 
+2.34.1
+

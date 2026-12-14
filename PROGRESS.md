@@ -395,3 +395,20 @@ cover yang sudah bekerja tidak pernah hilang karena percobaan refresh.
 
 **Belum di-deploy**: Kindle ter-unmount saat giliran deploy; build 14:15:51 siap di kartu begitu
 dipasang.
+
+## 23. Sesi 16 (14 Des): gamma, "All" search, tanda baca/download, tombol refresh, footer (patch 0008)
+
+Build 14:29:24, md5 siap; deploy tertunda karena Kindle ter-unmount.
+
+- **Gamma halaman** (-10..10, `2^(v/10)`) di dialog Settings, diterapkan sebagai LUT di
+  `MangaImageWidget::paintEvent`. Hasil render di-cache per (gambar, nilai) supaya drag halaman tidak
+  menghitung ulang tiap paint; menggeser slider langsung menggambar ulang halaman aktif.
+- **Pencarian semua sumber**: entri "All" di awal strip sumber; filter lalu berjalan di atas semua
+  katalog yang sudah diunduh dan menampilkan `Judul · Sumber`. Hasil diklik → pindah ke sumbernya
+  lalu buka manganya. Paginator sekarang menghitung baris model (juga benar untuk daftar gabungan).
+- **Daftar chapter**: chapter yang sudah dibaca abu-abu, yang belum tebal; chapter yang semua
+  halamannya ada di disk diberi tanda ✓ (satu listing direktori images + jumlah halaman yang sudah
+  dimuat). Status "sudah dibaca" hanya dipakai bila file progress memang ada.
+- **Tombol refresh** (↻) di header manga info: memperbarui chapter + cover.
+- **Footer status** opsional di pembaca (`Ch. x/y · hal x/y · jam · baterai`), menimpa bagian bawah
+  halaman dan hanya tampil saat bar tersembunyi; default mati (checkbox di Settings).
