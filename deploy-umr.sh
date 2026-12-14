@@ -90,6 +90,14 @@ chmod +x "$DEST/bin/fjclear"
 mkdir -p "$DEST/bin/sources"
 cp -a "$SRC"/. "$DEST/bin/sources/"
 
+# bin/cache/sources is what the app actually runs. It installs the bundled entries itself on start,
+# but an update from the sources repository replaces that index (upstream has none of the sources
+# added here), which is how Keikomik vanished from the source list: merge the bundled entries the
+# installed index is missing, so a deploy always leaves them installed.
+if [ -f "$DEST/bin/cache/sources/index.yaml" ] && command -v python3 >/dev/null 2>&1; then
+    python3 "$ROOT/tools/merge-sources.py" "$DEST"
+fi
+
 # --- CA bundle: Qt here ships no lib/ssl_certs, and UMR loads <dir>/cacert.pem itself
 if [ -f /etc/ssl/certs/ca-certificates.crt ]; then
     cp /etc/ssl/certs/ca-certificates.crt "$DEST/certs/cacert.pem"
