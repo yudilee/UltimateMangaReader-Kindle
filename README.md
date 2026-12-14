@@ -100,7 +100,10 @@ device: the Amazon framework keeps running, and only the panel is taken away fro
   once), the framebuffer is dumped and restored,
 - on exit pillow is enabled again and the home app started (`appmgrd start
   app://com.lab126.booklet.home`), which is what brings the Amazon UI back instead of a blank
-  screen.
+  screen. The launcher also **wakes the device explicitly**: while the reader runs it grabs the
+  touch panel, so the framework sees no input and powerd may have put the device into its screen
+  saver; if `com.lab126.powerd state` says `screenSaver`/`suspended`, the launcher presses powerd's
+  power button (`powerButton 1`, the same thing KOReader does) and waits for it to come back.
 
 The framework has to stay up because **the network lives in it**: `com.lab126.cmd wirelessEnable`,
 `com.lab126.wifid` and the DHCP client are all framework services (KOReader drives its Wi-Fi the

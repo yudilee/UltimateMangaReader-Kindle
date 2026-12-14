@@ -51,6 +51,39 @@ if [ "$APP" != "run" ] && [ "$2" != "run" ]; then
     exit 0
 fi
 
+# While the reader runs it grabs the touch panel, so the framework sees no input at all and powerd is
+# free to put the device into its screensaver or to suspend it. On exit that leaves the screen saver
+# (a clock and an icon) on the panel until someone taps it. Pressing powerd's own power button is
+# what the physical button does and what KOReader uses to toggle suspend (powerd.lua), so this wakes
+# the device explicitly instead of hoping for a tap.
+powerd_state() {
+    lipc-get-prop com.lab126.powerd state 2>/dev/null
+}
+
+powerd_asleep() {
+    case "$(powerd_state)" in
+        screenSaver | suspended | readyToSuspend) return 0 ;;
+    esac
+    return 1
+}
+
+wake_ui() {
+    if powerd_asleep; then
+        echo "--- powerd state: $(powerd_state) - waking it"
+        lipc-set-prop com.lab126.powerd powerButton 1 2>&1
+        i=0
+        while [ $i -lt 15 ] && powerd_asleep; do
+            i=$((i + 1))
+            sleep 1
+        done
+        echo "--- powerd state after waking: $(powerd_state)"
+    else
+        echo "--- powerd state: $(powerd_state)"
+    fi
+    # and give the framework its home screen back, which is what the user should see again
+    lipc-set-prop com.lab126.appmgrd start app://com.lab126.booklet.home 2>/dev/null
+}
+
 restore_ui() {
     if [ "$FRAMEWORK_UP" = 1 ]; then
         # KOReader's order: give the device its services and its home screen back, after showing it
@@ -62,7 +95,7 @@ restore_ui() {
         [ -f "$FB_DUMP" ] && cat "$FB_DUMP" > /dev/fb0 2>/dev/null
         rm -f "$FB_DUMP"
         lipc-set-prop com.lab126.pillow disableEnablePillow enable 2>/dev/null
-        lipc-set-prop com.lab126.appmgrd start app://com.lab126.booklet.home 2>/dev/null
+        wake_ui
         exit 0
     fi
 
@@ -76,7 +109,15 @@ restore_ui() {
             start $job 2>/dev/null
         fi
     done
-    lipc-set-prop com.lab126.appmgrd start app://com.lab126.booklet.home 2>/dev/null
+    # The framework needs a moment before its lipc services answer; then wake it explicitly, because
+    # it comes back in its screen saver (that was the "blank screen with a clock and a Kindle icon").
+    i=0
+    while [ -z "$(powerd_state)" ] && [ $i -lt 10 ]; do
+        i=$((i + 1))
+        sleep 1
+    done
+    echo "--- powerd answered after ${i}s"
+    wake_ui
     exit 0
 }
 

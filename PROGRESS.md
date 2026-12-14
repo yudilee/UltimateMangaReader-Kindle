@@ -190,3 +190,21 @@ Bundle 10:39 sekarang: entri KUAL 1 = mode framework hidup (default, model KORea
 mode lama "framework stopped", entri 3 = paint test. Belum diambil (kandidat berikutnya): frontlight
 lewat `lipc com.lab126.powerd flIntensity` (KOReader menyinkronkan dengan powerd, kita menulis sysfs),
 suspend lewat `lipc ... powerButton 1` (kita menulis `/sys/power/state` langsung), splash teks FBInk.
+
+## 14. Sesi 7 (14 Des): bangun eksplisit saat keluar (model KOReader)
+
+Keluar dari pembaca kadang meninggalkan layar kosong berjam + ikon Kindle: aplikasi memegang
+perangkat sentuh selama berjalan, jadi framework tidak melihat input dan powerd bebas menidurkan
+perangkat (screensaver/suspend). Launcher sekarang bangun secara eksplisit, memakai cara KOReader
+(`frontend/device/kindle/powerd.lua`: `toggleSuspend` = `com.lab126.powerd powerButton 1`):
+
+- `powerd_state()` membaca `lipc-get-prop com.lab126.powerd state`;
+- bila keadaannya `screenSaver`/`suspended`/`readyToSuspend`, `wake_ui()` menekan tombol daya
+  lewat lipc dan menunggu sampai tidak lagi tidur (maks 15 detik);
+- lalu `appmgrd start app://com.lab126.booklet.home` mengembalikan layar Home.
+- pada mode "framework stopped" launcher menunggu powerd menjawab (maks 10 detik) sebelum memutuskan,
+  karena layanan lipc baru hidup setelah job UI di-start.
+
+Log akan menunjukkan `--- powerd state: … - waking it` dan `--- powerd state after waking: …`.
+Kandidat berikutnya (belum diubah): frontlight lewat `lipc … flIntensity`, dan `suspend()` lewat
+`powerButton 1` alih-alih menulis `/sys/power/state` — dua-duanya agar powerd tetap sinkron.
