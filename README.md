@@ -11,7 +11,7 @@ Status, measurements and the open items are in [PROGRESS.md](PROGRESS.md).
 
 | Path | What it is |
 | --- | --- |
-| `patches/` | The app-side port as a patch against upstream `Rain92/UltimateMangaReader` |
+| `patches/` | The app-side port and the UI redesign as patches against upstream `Rain92/UltimateMangaReader` |
 | `qpa-kindle/` | The Qt platform plugin (`kindle` platform, FBInk based), vendored source |
 | `server-files/` | The launcher that ends up in the bundle (`run-umr.sh` and the KUAL entries) |
 | `deploy-umr.sh` | Builds the bundle on the mounted userstore (`/media/yudi/Kindle/extensions/umr`) |
@@ -38,7 +38,7 @@ and the Qt 6.12.1 Kindle build, both under `~/kindle`:
 ### The app
 
 `umr/` is a clone of upstream at the commit the port was made against, with the port applied:
-branch `kindle-port` (or `git am patches/0001-kindle-paperwhite-5-port.patch`). The build goes
+branch `kindle-port` (or `git am patches/*.patch`). The build goes
 into `build/Kindle`, the same layout Qt Creator uses:
 
 ```shell

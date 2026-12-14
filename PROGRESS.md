@@ -229,3 +229,28 @@ Perubahan:
 - **UI**: grid kosong menampilkan "No mangas yet - use the menu: Update Manga Lists" (dan "No manga
   matches the filter" saat filter tidak ketemu), dan kolom pencarian punya placeholder "Search
   mangas".
+
+## 16. Sesi 9 (14 Des): UI gaya Mihon (dari agen lain) — direview dan dideploy
+
+Perubahan UI (15 berkas, +1112/−422, dari agen "antigravity") sudah direview lalu dibangun dan
+dideploy (bundle 12:00, aplikasi md5 sama dengan build).
+
+Yang berubah: navigasi bawah 4 tab (Library/Browse/Updates/More) dengan pil aktif terbalik, judul
+header dinamis, keluar hanya lewat menu (tidak ada tombol Close di bilah navigasi lagi); Browse
+dengan strip sumber satu baris + tile terpilih terbalik + tombol "Update Manga Lists" di keadaan
+kosong + paginator Prev/Page/Next; Library berupa grid 3 kolom dengan `LibraryCardDelegate` (cover
+2:3, bingkai hitam, badge unread, judul 2 baris, progress + sumber) + keadaan kosong dengan tombol
+Browse Sources; Manga Info dengan sinopsis bisa dilipat, First/Continue/Latest, jumlah chapter dan
+paginator; HUD pembaca Library/Browse/Back; `eink.qss` dengan border 2px, search rounded, gaya
+navtab/primary/pager.
+
+Hasil review statis (yang dicek): selector QSS cocok dengan properti (`navtab`, `navActive`,
+`primary`, `pager`); `listViewLibrary` memang `IconMode` + `uniformItemSizes`; matematika paginator
+benar (`ceil(max/pageStep)+1`, minimum 1 halaman, tombol disable di ujung); delegate memakai
+`CoverRole`/`UnreadRole`/`UpdatedRole` yang diisi `updateCard`; slot klik memakai `qBound`/guard;
+diagnostik `[close]`/`closeEvent` + backtrace masih utuh; tidak ada pembagian nol (pageStep dan
+pageStep dijaga `qMax(1, …)`).
+
+Yang perlu dicek di perangkat (belum bisa dijalankan dari host): cropping cover 2:3 di 3 kolom,
+ruang caption 64 px logika (judul 2 baris + subjudul), tile sumber terbalik dengan ikon berlatang
+putih, tombol "Updates" membuka dialog modal, dan exit hanya lewat More → Exit.
