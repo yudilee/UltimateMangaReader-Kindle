@@ -434,3 +434,26 @@ Build 14:35:13, deploy tertunda (Kindle ter-unmount).
   Update daftar menolak mulai bila ruang < 80 MB (update menulis ulang semua daftar).
 - Saat start, bila ruang < 150 MB aplikasi memberi tahu sekali, dengan petunjuk ke Menu → Storage.
 - Tombol di dialog tetap: bersihkan gambar / info / semua / favorit tak valid.
+
+## 25. Sesi 18 (14 Des): MangaDex & Comick gagal update daftar — diagnosis
+
+Terverifikasi dari host: API MangaDex menjawab normal (`result:"ok"`, 54.963 judul) dan API Comick
+(`/api/search`) juga mengembalikan data. Jadi kode sumbernya memang mengharapkan bentuk yang benar;
+kegagalan terjadi di jaringan perangkat.
+
+Dugaan utama: **diblokir jaringan**. MangaDex diblokir ISP Indonesia (Kominfo) dan Comick sering di
+belakang Cloudflare; jawaban blokir berupa halaman HTML, sehingga `common.json()` gagal dan pesannya
+"Coudn't parse manga list" — persis yang muncul di log perangkat, berulang tanpa pernah berhasil.
+
+Yang dikirim (sumber 3.2, otomatis terpasang saat aplikasi berikutnya dijalankan):
+
+- Saat parse gagal, sumber mencatat status HTTP, panjang body, dan 160 karakter pertama di `umr.log`.
+- Bila jawabannya HTML, pesan errornya menjadi "… answered with a web page, not data: its api looks
+  blocked from this network." — jauh lebih jelas daripada "couldn't parse".
+
+Langkah konfirmasi: jalankan Update Manga Lists dengan hanya MangaDex dicentang, lalu lihat pesan /
+`grep -i "list failed\|answered with a web page" umr.log`. Bila memang blokir ISP, tidak ada
+perubahan kode yang bisa menembusnya (butuh VPN/proxy); sumber alternatif lebih masuk akal.
+
+Repository sumber upstream (`Rain92/UMR-MangaSources`) hanya berisi keenam sumber yang sama — tidak
+ada Lunar Manga maupun AllManga — jadi keduanya harus ditulis baru.
