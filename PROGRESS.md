@@ -457,3 +457,26 @@ perubahan kode yang bisa menembusnya (butuh VPN/proxy); sumber alternatif lebih 
 
 Repository sumber upstream (`Rain92/UMR-MangaSources`) hanya berisi keenam sumber yang sama — tidak
 ada Lunar Manga maupun AllManga — jadi keduanya harus ditulis baru.
+
+## 26. Sesi 18b (14 Des): tiga sumber gagal = tiga yang di belakang Cloudflare
+
+Pola yang terlihat setelah Mangakakalot diikutkan: **MangaDex, Comick, Mangakakalot gagal; MangaHere,
+MangaTown, MangaPlus berhasil**. Ketiganya yang gagal berada di belakang **Cloudflare**, ketiga yang
+berhasil tidak.
+
+Dari host (jaringan normal) semuanya sehat: sitemap Mangakakalot 200 (11 sitemap), API MangaDex
+`result: ok`, API Comick berisi data, API bab MangaBats sesuai bentuk yang dipakai sumber kita. Jadi
+kode sumbernya tidak basi — permintaan **dari perangkat** yang ditolak.
+
+Dikirim (sumber 3.3/3.3/3.2, terpasang otomatis saat start berikutnya):
+
+- Header yang dikirim ke ketiga host Cloudflare dilengkapi: `Accept` untuk API MangaDex/Comick,
+  `Referer` untuk Comick, dan User-Agent browser + Accept untuk Mangakakalove. Permintaan tanpa
+  `Accept` dengan UA bawaan Qt adalah persis yang ditantang bot management Cloudflare — bisa jadi
+  ini sudah menyelesaikannya.
+- Bila tetap gagal, log sekarang menyebut sebabnya: `mangadex list failed`, `comick search failed`,
+  `mangakakalot sitemap: status … bytes … found …`, dan pesan errornya berbunyi "answered with a web
+  page … looks blocked from this network" bila jawabannya HTML.
+
+Cara cek: Update Manga Lists dengan hanya ketiga sumber itu dicentang, lalu
+`grep -i "sitemap:\|list failed\|search failed\|answered with a web page" umr.log`.
