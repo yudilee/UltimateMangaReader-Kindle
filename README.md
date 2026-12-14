@@ -16,6 +16,8 @@
 
 This project is a Kindle port of **[UltimateMangaReader](https://github.com/Rain92/UltimateMangaReader)** by [Rain92](https://github.com/Rain92), originally created for Kobo e-readers.
 
+> **AI-Assisted Development:** This Kindle port was created using AI (**Antigravity + DeepSeek Harness**).
+
 - **Upstream App:** [Rain92/UltimateMangaReader](https://github.com/Rain92/UltimateMangaReader) (GPL / upstream license applies to `umr/` and `patches/`)
 - **Display & Refresh Backend:** [NiLuJe/FBInk](https://github.com/NiLuJe/FBInk)
 - **Toolchain:** [koreader/koxtoolchain](https://github.com/koreader/koxtoolchain) (`arm-kindlehf`)
