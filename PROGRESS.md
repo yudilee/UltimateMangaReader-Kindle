@@ -118,3 +118,30 @@ Dari `umr.log` (dua kali jalan: 09:52:50-10:32 dan 10:32:59-10:36:10):
 - Launcher: `lipc com.lab126.cmd wirelessEnable` gagal setelah `lab126` dihentikan (sudah
   diduga); `udhcpc` + route manual memulihkan jaringan dalam 13 detik, total dari stop UI ke
   aplikasi jalan ~30 detik.
+
+## 11. Sesi 4 (14 Des, 09:48 berjalan): setelah dpr 2,78 aktif
+
+Hasil jalan pertama dengan `logicaldpitarget=108` (09:48:26-09:49:35):
+
+- **Ukuran UI benar**: region yang dicat 139x139 piksel untuk tombol 50x50 satuan logika
+  (139/2,78 = 50), jadi rasio 300/108 memang aktif. Baris tombol Home/Favorites/Close ada di
+  `navigationBar` di bawah; tap (1053,1579) → Close di kanan bawah, jadi penutupan itu wajar.
+- **Masalah**: aplikasi baru menggambar setelah 8 tap. Sebelum itu tidak ada satu pun
+  `Region:` (tidak ada refresh), dan launcher butuh 64 detik untuk revive jaringan karena
+  pengecekan route menunggu sampai timeout padahal route sudah ada.
+- Di tengah jalan muncul inisialisasi FBInk kedua (fjclear) **saat aplikasi masih hidup**,
+  artinya `restore_ui` pernah jalan di tengah. Pemanggilnya belum pasti.
+- `kindle device: "Kindle" hardware: ""`: `/proc/cpuinfo` dilaporkan berukuran 0, sehingga loop
+  `atEnd()` tidak pernah membaca apa pun (sudah diperbaiki: `readAll()`).
+
+Yang dipasang untuk satu kali jalan berikut (bundle 14 Des 10:06):
+
+| Alat | Gunanya |
+| --- | --- |
+| `QT_MESSAGE_PATTERN` jam `hh:mm:ss.zzz` | setiap baris log punya waktu, jadi urutan tap/paint/refresh terbaca |
+| `UMR_PROFILE=1` | lap waktu startup aplikasi + baris `GUI stall` bila thread GUI terblokir |
+| plugin: `kobofb: initialized in pid … dpr …`, `[redraw] dirty … windows …`, `[redraw] refresh … wfm …`, `kobofb: refresh failed, region …` | membedakan "tidak ada yang dicat" dari "dicat tapi refresh gagal" |
+| plugin: `kobofb: new window …` | ukuran window yang diminta vs layar |
+| launcher: rotasi `umr.log` → `umr.log.1`, `--- lab126 before the app: …` | satu log per jalan; apakah UI Amazon hidup lagi sebelum aplikasi diambil alih |
+| `fjclear: pid … clearing …` | memastikan siapa yang menghapus panel |
+| revive jaringan dibatasi ~25 detik, cek route diulang setelah klien DHCP keluar | start tidak lagi tertahan 60 detik |

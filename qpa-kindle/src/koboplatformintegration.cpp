@@ -117,6 +117,10 @@ QPlatformWindow *KoboPlatformIntegration::createPlatformWindow(QWindow *window) 
     if (auto backingStore = liveBackingStores.value(window))
         fbWindow->setBackingStore(backingStore);
 
+    if (debug)
+        qDebug() << "kobofb: new window" << window << "type" << window->type() << "geometry" << window->geometry()
+                 << "screen" << window->screen()->geometry();
+
     return fbWindow;
 }
 

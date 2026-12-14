@@ -34,8 +34,11 @@ static QString cpuinfoHardware()
     QFile f(QStringLiteral("/proc/cpuinfo"));
     if (!f.open(QIODevice::ReadOnly | QIODevice::Text))
         return {};
-    while (!f.atEnd()) {
-        const QString line = QString::fromLatin1(f.readLine());
+    // readAll(), not an atEnd() loop: procfs reports a size of 0, so a QFile atEnd() is true before
+    // the first read and the model string never arrived (the device logged hardware: "").
+    const QList<QByteArray> lines = f.readAll().split('\n');
+    for (const QByteArray &raw : lines) {
+        const QString line = QString::fromLatin1(raw);
         if (line.startsWith(QStringLiteral("Hardware"))) {
             const int colon = line.indexOf(QLatin1Char(':'));
             if (colon >= 0)

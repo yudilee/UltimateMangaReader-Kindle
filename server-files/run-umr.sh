@@ -22,6 +22,8 @@ case "$APP" in
 esac
 
 if [ "$APP" != "run" ] && [ "$2" != "run" ]; then
+    # One run per log: the old one is kept next to it (the app and the launcher write to the same file).
+    [ -f "$LOG" ] && mv -f "$LOG" "$LOG.1"
     if command -v setsid > /dev/null 2>&1; then
         setsid sh "$0" "$APP" run >> "$LOG" 2>&1 < /dev/null &
     else
@@ -87,25 +89,36 @@ hold_light() {
 }
 
 
+has_default_route() {
+    awk 'NR>1 && $2=="00000000" {found=1} END {exit !found}' /proc/net/route 2>/dev/null
+}
+
 # DHCP comes back with an address but no default route on this firmware (measured: wlan0 has
 # 192.168.1.19 while /proc/net/route has no 00000000 entry), so UMR's connectivity probe fails even
 # though the link is up. Derive the gateway from the /24 the lease landed in and add the route.
 add_default_route() {
     line=$(ifconfig wlan0 2>/dev/null | grep 'inet addr' | head -1)
     ip=$(echo "$line" | sed -n 's/.*inet addr:\([0-9.]*\).*/\1/p')
-    [ -n "$ip" ] || return 1
+    [ -n "$ip" ] || { echo "--- no wlan0 address yet"; return 1; }
     gw=$(echo "$ip" | cut -d. -f1-3).1
     route add default gw "$gw" wlan0 2>&1 || ip route add default via "$gw" dev wlan0 2>&1
-    if awk 'NR>1 && $2=="00000000" {found=1} END {exit !found}' /proc/net/route 2>/dev/null; then
+    sleep 1
+    if has_default_route; then
         echo "--- default route via $gw added"
         return 0
     fi
-    echo "--- could not add a default route"
+    echo "--- could not add a default route via $gw"
     return 1
 }
 
 # Bring the radio back after the UI job was stopped. Order matters: the upstart job first (it owns
-# the process), then the lipc switch, then wait for a real default route.
+# the process), then the lipc switch, then the address and the route.
+#
+# The lease arrives without a route (measured), and a DHCP client that exits after the route was
+# added can take it away again - which is how this wait once ran into its 60 s timeout while the
+# route was already there. So: wait for the address, add the route, then check that it survived.
+# The app brings the wifi up itself if this fails, so give up after ~25 s rather than leaving the
+# panel frozen for a minute.
 revive_wifi() {
     diag "before revive"
     echo "--- initctl list (jobs)"
@@ -120,28 +133,35 @@ revive_wifi() {
     # the framework owns DHCP on this device, so ask the client directly
     ifconfig wlan0 up 2>&1
     if command -v dhcpcd > /dev/null 2>&1; then
-        echo "--- dhcpcd wlan0: $(dhcpcd wlan0 2>&1 | head -2)"
+        echo "--- dhcpcd wlan0: $(dhcpcd -t 10 wlan0 2>&1 | head -2)"
     elif command -v udhcpc > /dev/null 2>&1; then
         echo "--- udhcpc: $(udhcpc -i wlan0 -q -n -t 5 2>&1 | head -2)"
     else
         echo "--- no dhcp client found (dhcpcd/udhcpc)"
     fi
+
     i=0
-    while [ $i -lt 60 ]; do
-        if awk 'NR>1 && $2=="00000000" {found=1} END {exit !found}' /proc/net/route 2>/dev/null; then
-            echo "--- default route is back after ${i}s"
-            diag "after revive"
-            return 0
-        fi
-        if [ $i -eq 12 ]; then
-            # the lease may already be there without a route: check once, midway
-            awk 'NR>1 && $2!="00000000"' /proc/net/route >/dev/null 2>&1 && add_default_route
-        fi
+    while [ $i -lt 15 ]; do
+        ifconfig wlan0 2>/dev/null | grep -q 'inet addr' && break
         i=$((i + 1))
         sleep 1
     done
+    echo "--- wlan0 address after ${i}s: $(ifconfig wlan0 2>/dev/null | sed -n 's/.*inet addr:\([0-9.]*\).*/\1/p' | head -1)"
+
     add_default_route
-    echo "--- no default route after 60 s"
+    i=0
+    while [ $i -lt 10 ]; do
+        if has_default_route; then
+            echo "--- default route is there after ${i}s"
+            diag "after revive"
+            return 0
+        fi
+        i=$((i + 1))
+        sleep 1
+        [ $i -eq 5 ] && add_default_route
+    done
+    add_default_route && has_default_route && diag "after revive" && return 0
+    echo "--- no default route, starting the app anyway (it brings the wifi up itself)"
     diag "after revive (failed)"
     return 1
 }
@@ -158,6 +178,12 @@ export QT_QPA_PLATFORM_PLUGIN_PATH="$BASE/plugins/platforms"
 export QT_QPA_PLATFORM=kindle:debug:logicaldpitarget=108
 export QT_QPA_FONTDIR="$BASE/fonts"
 export SSL_CERT_FILE="$BASE/certs/cacert.pem"
+# Timestamps in every line of umr.log: the interesting part of a run is always the order and the
+# time between the launcher, the plugin and the app.
+export QT_MESSAGE_PATTERN="%{time hh:mm:ss.zzz} %{message}"
+# UMR_PROFILE adds the app's startup laps and "GUI stall" lines (a blocked gui thread is why the
+# first frame can be late); drop it once the start is sorted out.
+export UMR_PROFILE=1
 export HOME=/mnt/us
 cd "$BASE" || exit 1
 
@@ -190,13 +216,25 @@ if [ "$STOP_UI" = 1 ]; then
     hold_light
     diag "after stopping the UI"
     revive_wifi
+
+    # The framework can come back while the network is revived (a run started under a restarted
+    # Amazon UI and painted underneath it: nothing appeared until the next tap). Check right before
+    # taking the screen over, and once more stop it instead of sharing the panel with it.
+    st=$(status lab126 2>&1)
+    echo "--- lab126 before the app: $st"
+    if echo "$st" | grep -q 'start/running'; then
+        echo "--- lab126 is back, stopping it again"
+        stop lab126
+        sleep 2
+        echo "--- lab126 now: $(status lab126 2>&1)"
+    fi
 else
     echo "--- keeping the Amazon UI running (no radio teardown)"
     lipc-set-prop com.lab126.powerd preventScreenSaver 1 2>/dev/null || true
     diag "with the UI still running"
 fi
 
-echo "=== starting $APP $(date)"
+echo "=== starting $APP (pid $$) $(date)"
 if [ "$APP" = "painttest" ]; then
     "$BASE/bin/painttest"
 else

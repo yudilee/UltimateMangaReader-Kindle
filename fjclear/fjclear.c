@@ -23,6 +23,11 @@ int main(int argc, char *argv[])
     cfg.is_flashing = true;
     cfg.is_cleared = (argc > 1 && strcmp(argv[1], "-b") == 0);
 
+    // The launcher's log is shared with the app, and this runs from its EXIT trap as well: the line
+    // says when the panel was wiped and by which process.
+    fprintf(stderr, "fjclear: pid %d clearing %sthe panel\n", (int)getpid(),
+            cfg.is_cleared ? "to black, " : "");
+
     int fbfd = fbink_open();
     if (fbfd < 0) {
         fprintf(stderr, "fjclear: cannot open the framebuffer (%d)\n", fbfd);
@@ -45,5 +50,6 @@ int main(int argc, char *argv[])
 
     fbink_wait_for_complete(fbfd, LAST_MARKER);
     fbink_close(fbfd);
+    fprintf(stderr, "fjclear: pid %d done (%d)\n", (int)getpid(), rc);
     return rc < 0 ? 1 : 0;
 }

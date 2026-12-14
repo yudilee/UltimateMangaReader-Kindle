@@ -9,8 +9,10 @@
 #include <QtCore/QRegularExpression>
 #include <QtFbSupport/private/qfbbackingstore_p.h>
 #include <QtFbSupport/private/qfbwindow_p.h>
+#include <QtGui/QGuiApplication>
 #include <QtGui/QPainter>
 #include <cstring>
+#include <unistd.h>
 
 // fb_var_screeninfo.grayscale value for 8bpp grayscale, the same in the mxcfb and MTK hwtcon headers
 #ifndef GRAYSCALE_8BIT
@@ -206,6 +208,11 @@ bool KoboFbScreen::initialize()
                 QString::number(koboDevice->dpi / (double)logicalDpiTarget, 'g', 8).toLatin1());
 #endif
     }
+
+    // The ratio decides whether the app's 108 dpi sizes match its point sized fonts (see the port's
+    // README), so it has to be visible in the log next to the geometry Qt gives the windows.
+    qDebug() << "kobofb: initialized in pid" << ::getpid() << "geometry" << mGeometry << "stride"
+             << mBytesPerLine << "dpr" << qGuiApp->devicePixelRatio() << "logicalDpiTarget" << logicalDpiTarget;
 
     return true;
 }
@@ -446,6 +453,7 @@ void KoboFbScreen::doManualRefresh(const QRect &region)
 
         FBInkConfig pc = fbink_cfg;
         pc.no_refresh = true;
+        const bool firstFrame = mFirstFrame;
         fbink_print_raw_data(mFbFd, packed.data(), w, h, static_cast<size_t>(w) * h, r.left(), r.top(), &pc);
 
         // Text was doubling up because consecutive partial refreshes never cleared the old pixels.
@@ -459,7 +467,15 @@ void KoboFbScreen::doManualRefresh(const QRect &region)
             rc.is_flashing = true;
             mFirstFrame = false;
         }
-        fbink_refresh(mFbFd, r.top(), r.left(), w, h, &rc);
+        const int rv = fbink_refresh(mFbFd, r.top(), r.left(), w, h, &rc);
+        // A refresh that fails leaves the panel stale until the next one: say which region and
+        // waveform it was, and never let a failure go unnoticed.
+        if (rv < 0)
+            qWarning() << "kobofb: refresh failed, region" << r << "wfm" << rc.wfm_mode << "flashing"
+                       << rc.is_flashing << "first frame" << firstFrame << "rv" << rv;
+        else if (debug)
+            qDebug() << "[redraw] refresh" << r << "wfm" << rc.wfm_mode << "flashing" << rc.is_flashing
+                     << "first frame" << firstFrame;
     }
     else
     {
@@ -475,6 +491,11 @@ QRegion KoboFbScreen::doRedraw()
     QElapsedTimer timer;
     if (profile)
         timer.start();
+
+    // What wakes the screen up: a first paint that never comes is either no dirty region at all or a
+    // window that was never composited.
+    if (debug)
+        qDebug() << "[redraw] dirty" << mRepaintRegion << "windows" << mWindowStack.size();
 
     const QRect screenRect(QPoint(0, 0), mGeometry.size());
     QRect r;
@@ -502,7 +523,11 @@ QRegion KoboFbScreen::doRedraw()
     QRegion touched = QFbScreen::doRedraw();
 
     if (touched.isEmpty() && direct.isEmpty())
+    {
+        if (debug)
+            qDebug() << "[redraw] nothing painted";
         return touched;
+    }
 
     const qint64 compositeNs = profile ? timer.nsecsElapsed() - directNs : 0;
 
