@@ -595,3 +595,27 @@ untuk situs yang JS-heavy tidak bisa diverifikasi dari sini.
 Usulan: tambahkan **"dump url"** kecil di aplikasi (simpan HTML mentah satu URL ke userstore) supaya
 selektor bisa ditulis tepat untuk komiknesia/komiku/mangafire; sementara itu mangakatana bisa
 dikerjakan dengan fallback logging seperti keikomik.
+
+## 33. Sesi 22: tambahan sumber dari repo keiyoushi
+
+Metode: `src/<lang>/<id>/build.gradle.kts` memberi `baseUrl`, `contentWarning` (SAFE/MIXED/NSFW) dan
+`theme` (template bersama). `theme = "colorlibanime"`/`"madara"` berarti selektornya bersama = kerja
+paling ringan; tanpa theme berarti kustom.
+
+Ditambahkan (semua SAFE, HTML polos, sudah di-deploy):
+
+- **Komik AV** (`komikav.net`): `/comic-list/?page=N`, chapter `/chapter-…`, halaman `img.imgku`.
+- **Sekte Komik** (`01.sektekomik.id`): tema colorlibanime (kartu `.product__item`, chapter
+  `.anime__details__episodes`, halaman `.read-img img`).
+- **MG Komik** (`web1.mgkomik.cc`): `/komik/?filter=&order_by=trending&page=N`, kartu `.manga-card`,
+  chapter `#chapterList .chapter-list-item a.chapter-link`, halaman `.reading-content img`.
+
+Ditolak/ditunda setelah diperiksa: **Softkomik** (props Next.js terenkripsi CryptoJS + sesi
+X-Token/X-Sign + fallback WebView), **MangaK** (`mangak.io`, tema tapi MIXED), **Flame Comics**
+(Next.js `_next/data/<buildId>` dengan build id yang berganti tiap deploy), **MangaRead.org**
+(Madara tapi MIXED).
+
+Catatan teknis penting: template Madara memuat daftar lewat **POST** ke `admin-ajax.php`
+(`action=madara_load_more`), sedangkan HTTP di Lua hanya GET. Daftar Madara tetap bisa diambil dari
+HTML arsip (`/<mangaSubString>/?page=N&m_orderby=views`), jadi **Manhua Plus** (SAFE, tema madara)
+bisa dibuat dengan jalur itu.
