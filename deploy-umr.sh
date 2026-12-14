@@ -40,7 +40,7 @@ rm -f "$DEST/config.xml" "$DEST/menu.json"
 mkdir -p "$DEST/bin"
 rm -f "$DEST/bin/UltimateMangaReader" "$DEST/bin/painttest" "$DEST/bin/fjclear" \
       "$DEST/bin/run-umr.sh" "$DEST/bin/run-reader.sh" "$DEST/bin/run-painttest.sh" \
-      "$DEST/bin/run-reader-keepui.sh"
+      "$DEST/bin/run-reader-stopui.sh" "$DEST/bin/run-reader-keepui.sh"
 mkdir -p "$DEST/bin" "$DEST/lib" "$DEST/plugins/platforms" "$DEST/plugins/imageformats" \
          "$DEST/plugins/tls" "$DEST/plugins/iconengines" "$DEST/sources" "$DEST/fonts" \
          "$DEST/qt/lib" "$DEST/qt/lib/fonts" "$DEST/qt/plugins" "$DEST/certs"
@@ -100,15 +100,15 @@ done
 cp "$ROOT/server-files/run-umr.sh" "$DEST/bin/run-umr.sh"
 cp "$ROOT/server-files/run-reader.sh" "$DEST/bin/run-reader.sh"
 cp "$ROOT/server-files/run-painttest.sh" "$DEST/bin/run-painttest.sh"
-cp "$ROOT/server-files/run-reader-keepui.sh" "$DEST/bin/run-reader-keepui.sh"
-chmod 755 "$DEST/bin/run-umr.sh" "$DEST/bin/run-reader.sh" "$DEST/bin/run-painttest.sh" "$DEST/bin/run-reader-keepui.sh"
+cp "$ROOT/server-files/run-reader-stopui.sh" "$DEST/bin/run-reader-stopui.sh"
+chmod 755 "$DEST/bin/run-umr.sh" "$DEST/bin/run-reader.sh" "$DEST/bin/run-painttest.sh" "$DEST/bin/run-reader-stopui.sh"
 
 cat > "$DEST/menu.json" <<'EOF'
 {
 	"items": [
 		{"name": "1. UltimateMangaReader", "priority": 1, "action": "bin/run-reader.sh"},
-		{"name": "2. Paint test (diagnostic)", "priority": 2, "action": "bin/run-painttest.sh"},
-		{"name": "3. Reader (UI kept, WiFi alive)", "priority": 3, "action": "bin/run-reader-keepui.sh"}
+		{"name": "2. Reader (framework stopped)", "priority": 2, "action": "bin/run-reader-stopui.sh"},
+		{"name": "3. Paint test (diagnostic)", "priority": 3, "action": "bin/run-painttest.sh"}
 	]
 }
 EOF
@@ -150,7 +150,7 @@ done
 
 # --- everything the launcher needs: a missing one of these only shows up as a cryptic failure on
 # the device (an app that cannot start, or a launcher step that silently does nothing)
-for f in bin/UltimateMangaReader bin/fjclear bin/painttest bin/run-umr.sh \
+for f in bin/UltimateMangaReader bin/fjclear bin/painttest bin/run-umr.sh bin/run-reader.sh \
          plugins/platforms/libkindle.so qt/lib/libQt6Core.so.6 qt/lib/libQt6Widgets.so.6 \
          certs/cacert.pem sources/index.yaml menu.json config.xml; do
     [ -e "$DEST/$f" ] || die "$f did not end up in the bundle"

@@ -170,3 +170,23 @@ Perbaikan yang dipasang (bundle 10:33):
 | Radio dihidupkan oleh **aplikasi** (`enableWifi`): start job wifid/wifim/wifis, `ifconfig wlan0 up`, tunggu carrier sampai 20 s, `udhcpc` sampai 3 putaran, lalu route default dari /24. Retry di dialog sekarang benar-benar mengulang seluruh proses | `umr/src/device_kindle.cpp` |
 | Launcher hanya melakukan bagian cepat: start job + interface + tunggu carrier 10 s + satu kali DHCP + route. Panel tidak lagi tertahan 60 detik sebelum aplikasi jalan | `server-files/run-umr.sh` |
 | Log `dpr` dipindah ke pembuatan window (tempat Qt sudah menerapkan skala) | `qpa-kindle/src/*` |
+
+## 13. Sesi 6 (14 Des): mengambil model launcher KOReader
+
+KOReader (terpasang di `/mnt/us/koreader`) terbukti jalan baik di perangkat ini, dan launcher-nya
+(`koreader.sh`, `libkohelper.sh`, `frontend/device/kindle/*`) memecahkan tepat masalah kita:
+
+| Yang diambil dari KOReader | Untuk apa |
+| --- | --- |
+| Framework **dibiarkan hidup**; hanya panel yang diambil | WiFi (`com.lab126.cmd wirelessEnable`, `com.lab126.wifid`, DHCP), powerd dan lipc semuanya layanan framework — itu sebabnya mode "stop UI" selalu kehilangan jaringan |
+| `lipc-set-prop com.lab126.pillow disableEnablePillow disable` | status bar/clock-lah yang berkala menggambar ulang di atas aplikasi; itu juga "layar kosong berjam" setelah keluar |
+| `killall -STOP volumd` | kabel USB tidak boleh beralih ke mode USBMS saat aplikasi jalan (penyebab perangkat wedge lewat USBnet) |
+| dump `/dev/fb0` sebelum, `cat` balik setelah | panel tidak menampilkan frame aplikasi yang sudah mati |
+| `lipc-set-prop com.lab126.appmgrd start app://com.lab126.booklet.home` saat keluar | mengembalikan layar Home Amazon, bukan layar kosong |
+| `trap "" TERM` sekitar `stop lab126` | **misteri fjclear di tengah jalan terjawab**: stop job framework mengirim SIGTERM ke proses yang dijalankan dari job itu (KUAL), sehingga trap EXIT kita jalan di tengah sesi |
+| stop/start daftar service (stored, webreader, ... statusbar) | membebaskan RAM dan mencegah gambar ulang |
+
+Bundle 10:39 sekarang: entri KUAL 1 = mode framework hidup (default, model KOReader), entri 2 =
+mode lama "framework stopped", entri 3 = paint test. Belum diambil (kandidat berikutnya): frontlight
+lewat `lipc com.lab126.powerd flIntensity` (KOReader menyinkronkan dengan powerd, kita menulis sysfs),
+suspend lewat `lipc ... powerButton 1` (kita menulis `/sys/power/state` langsung), splash teks FBInk.

@@ -85,17 +85,35 @@ result. `DEST`, `QT`, `PLUGIN`, `APP`, `SYSROOT` can be overridden from the envi
 app's data in `bin/cache` (installed sources, manga lists, pages) and `bin/screensavers` is
 kept: only the files the script owns are replaced.
 
-On the device, KUAL shows three entries: *Reader* (stops the Amazon UI), *Paint test* and
-*Reader (UI kept, WiFi alive)*. The launcher logs to `/mnt/us/extensions/umr/umr.log`.
+On the device, KUAL shows three entries: *UltimateMangaReader* (the default), *Reader (framework
+stopped)* and *Paint test*. The launcher logs to `/mnt/us/extensions/umr/umr.log` (rotated to
+`umr.log.1` on every start).
 
-Two things the launcher depends on, both measured on the device:
+The default mode is modelled on KOReader's Kindle launcher, because that is what is proven on this
+device: the Amazon framework keeps running, and only the panel is taken away from it —
+
+- `com.lab126.pillow disableEnablePillow disable` stops the status bar, whose clock is what
+  periodically repaints over the app (and what was left as "a blank screen with the time" after an
+  exit),
+- the reader/archive services are stopped for their RAM, `volumd` is SIGSTOPped so plugging the
+  cable does not switch to USB mass storage while the app runs (that is what wedged the device
+  once), the framebuffer is dumped and restored,
+- on exit pillow is enabled again and the home app started (`appmgrd start
+  app://com.lab126.booklet.home`), which is what brings the Amazon UI back instead of a blank
+  screen.
+
+The framework has to stay up because **the network lives in it**: `com.lab126.cmd wirelessEnable`,
+`com.lab126.wifid` and the DHCP client are all framework services (KOReader drives its Wi-Fi the
+same way). The *framework stopped* entry is the old mode, kept as a fallback: it kills the radio and
+the lease with the framework, so the launcher rebuilds them and the app finishes the job
+(`KindleDevice::enableWifi`). Two details matter there, both learned from KOReader:
 
 - KUAL's action is a child of the upstart job `lab126`, so it re-execs itself through `setsid`
-  before stopping the UI.
-- Stopping `lab126` also kills `wifid`, the DHCP lease and the frontlight, so the launcher keeps
-  the light on and brings `wifid` and the default route back before starting the app. With an
-  active USB network gadget it does not stop the UI at all (that detached the gadget and wedged
-  the device once) unless `FORCE_STOP_UI=1`.
+  before stopping the UI **and masks SIGTERM while stopping it** — the stop sends SIGTERM to
+  everything started from that job, so without the mask the EXIT trap fires mid-run, wipes the panel
+  and brings the Amazon UI back over the app (that is exactly what happened once).
+- With an active USB network gadget the launcher does not stop the UI at all (it would detach the
+  gadget), unless `FORCE_STOP_UI=1`.
 
 ## Invariants that are easy to break
 
