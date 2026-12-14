@@ -23,6 +23,8 @@ public:
     QDpi logicalBaseDpi() const override;
 
     void setFullScreenRefreshMode(WaveForm waveform);
+    // 1 would flash on every page sized update, 4 is the default (the e-reader convention).
+    void setFlashCadence(int updates) { mFlashCadence = qMax(1, updates); }
 
     void clearScreen(bool waitForCompleted);
 
@@ -70,6 +72,8 @@ private:
     // Ghosting: page sized partial updates leave the previous page behind, so every few of them get a
     // flashing GC16 pass, and a drag (A2/DU) is followed by one full flashing pass.
     int mContentUpdates = 0;
+    // How many page sized partial updates go by before one flashing pass (settable from the app).
+    int mFlashCadence = 4;
     bool mClearAfterFast = false;
     bool waitForRefresh;
     bool useHardwareDithering;

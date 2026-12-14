@@ -1,0 +1,649 @@
+From fc3258f84668f39aa395daa8047dd59dd2f6c7e2 Mon Sep 17 00:00:00 2001
+From: yudilee <yudi@hartonomotor-group.com>
+Date: Mon, 14 Dec 2026 13:48:41 +0700
+Subject: [PATCH] Never leave the panel dark, Library filter/sort, configurable
+ flash cadence, start on Library
+
+- Frontlight: a level of 0 turns both LEDs off, so a restart with that value kept the black panel
+  and the slider was invisible. The level that was on last is now kept in cache/frontlight.dat and
+  restored when the panel comes up dark; 0 stays a valid choice during a session.
+- Library: a QSortFilterProxyModel between the grid and the model filters (All / Unread / Updated)
+  and sorts (Recent = the FavoritesManager order, Title, Unread) without touching that order. Two
+  compact buttons in a toolbar above the grid cycle the modes, and a filtered-empty grid says so
+  instead of offering Browse Sources.
+- Flash cadence: new setting (2 / 4 / 8 / 16 page sized updates between two flashing passes) in the
+  settings dialog, applied through Device::setFlashCadence() to the plugin's doManualRefresh().
+- The Kindle backend's kindleSetFastRefresh/kindleSetDithering hooks were resolved by name but the
+  plugin never implemented them, so setFastRefresh() and setDithering() were silent no-ops; the
+  plugin now answers kindleSetFastRefresh, kindleSetDithering and kindleSetFlashCadence.
+- Start on the Library tab when there are favorites (the Mihon convention), Browse otherwise.
+---
+ src/device.h                    |   3 +
+ src/device_kindle.cpp           | 112 +++++++++++++++++++++-----------
+ src/settings.cpp                |   6 +-
+ src/settings.h                  |   2 +
+ src/widgets/favoriteswidget.cpp | 111 ++++++++++++++++++++++++++++++-
+ src/widgets/favoriteswidget.h   |   8 +++
+ src/widgets/favoriteswidget.ui  |  51 +++++++++++++++
+ src/widgets/mainwidget.cpp      |  10 +++
+ src/widgets/settingsdialog.cpp  |  15 +++++
+ src/widgets/settingsdialog.h    |   1 +
+ src/widgets/settingsdialog.ui   |  54 +++++++++++++++
+ 11 files changed, 330 insertions(+), 43 deletions(-)
+
+diff --git a/src/device.h b/src/device.h
+index 9e44c2a..d6f1e2c 100644
+--- a/src/device.h
++++ b/src/device.h
+@@ -17,6 +17,9 @@ public:
+     // The e-ink refresh mode of the whole screen: fast (e.g. while scrolling) or in full quality.
+     virtual void setFastRefresh(bool fast) = 0;
+     virtual void setDithering(bool enabled) = 0;
++    // Every how many page sized partial refreshes a full flashing refresh clears the panel (the
++    // e-ink ghosting cadence). The devices that can't do it keep the default of doing nothing.
++    virtual void setFlashCadence(int) {}
+     // Otherwise taps come as mouse clicks.
+     virtual bool hasTouchScreen() const = 0;
+     // Text is entered with the on-screen keyboard.
+diff --git a/src/device_kindle.cpp b/src/device_kindle.cpp
+index cc60e60..d3a2334 100644
+--- a/src/device_kindle.cpp
++++ b/src/device_kindle.cpp
+@@ -17,6 +17,7 @@
+ #include <QThread>
+ #include <QTimer>
+ 
++#include "staticsettings.h"
+ #include "device.h"
+ 
+ // Kindle backend (Paperwhite 11th gen / MT8110 "Bellatrix", firmware 5.19.x, jailbroken).
+@@ -123,6 +124,14 @@ public:
+             f(enabled ? 1 : 0);
+     }
+ 
++    // How many page sized partial refreshes go by before a flashing pass (see doManualRefresh in the
++    // plugin). The user sets this in the settings.
++    void setFlashCadence(int updates) override
++    {
++        if (auto f = reinterpret_cast<void (*)(int)>(QGuiApplication::platformFunction("kindleSetFlashCadence")))
++            f(updates);
++    }
++
+     bool hasTouchScreen() const override { return true; }
+     bool needsVirtualKeyboard() const override { return true; }
+ 
+@@ -156,51 +165,29 @@ public:
+         const QString white = whiteBrightnessNode();
+         if (white.isEmpty())
+             return;
+-        // On first startup with fresh settings (light == 0), keep whatever the system had instead
+-        // of forcing the screen dark. Once the user adjusts either slider, apply exact values (including 0 = off).
+-        if (!frontlightInitialized && light <= 0) {
++
++        // On first startup with fresh settings (light == 0), keep whatever the system had instead of
++        // forcing the screen dark. Once the user touches a slider, exact values are applied (0 = off).
++        if (!frontlightInitialized && light <= 0)
++        {
+             frontlightInitialized = true;
++            // A previous run may have left the panel dark (0 means both LEDs off). Keeping "whatever
++            // the system had" would then start on a black screen with the slider invisible, so bring
++            // back the last level that was on instead.
++            const int panelLevel = readInt(white, 0);
++            const int remembered = readInt(rememberedLevelPath(), 0);
++            if (panelLevel <= 0 && remembered > 0)
++            {
++                applyFrontlight(remembered, 0);
++                return;
++            }
+             rememberFrontlight();
+             return;
+         }
++
+         frontlightInitialized = true;
+         rememberFrontlight();
+-
+-        const int level = qBound(0, light, 24);
+-        const int warmth = qBound(0, naturalLight, 24);
+-        const int whiteMax = qMax(1, readInt(QFileInfo(white).absolutePath() + "/max_brightness", 2047));
+-        const QString amber = amberBrightnessNode();
+-        const int amberMax = amber.isEmpty()
+-                                 ? 0
+-                                 : qMax(1, readInt(QFileInfo(amber).absolutePath() + "/max_brightness", 2047));
+-
+-        if (level == 0) {
+-            // Kindle behavior: Brightness 0 turns BOTH white and amber LEDs off completely.
+-            writeText(white, "0");
+-            if (!amber.isEmpty())
+-                writeText(amber, "0");
+-            return;
+-        }
+-
+-        // Perceptual gamma (~2.2) curve matching Kindle's 1..24 steps so low levels are dim for night reading
+-        // and total luminance stays steady while sweeping Warmth from 0 (cool white) to 24 (full amber).
+-        const double intensity = std::pow(static_cast<double>(level) / 24.0, 2.2);
+-        const double warmRatio = amber.isEmpty() ? 0.0 : static_cast<double>(warmth) / 24.0;
+-        const double coolRatio = 1.0 - warmRatio;
+-
+-        int whiteVal = static_cast<int>(std::lround(intensity * coolRatio * whiteMax));
+-        int amberVal = static_cast<int>(std::lround(intensity * warmRatio * amberMax));
+-        // Guarantee at least minimal visible illumination when level >= 1
+-        if (whiteVal == 0 && amberVal == 0) {
+-            if (warmRatio >= 0.5 && !amber.isEmpty())
+-                amberVal = 1;
+-            else
+-                whiteVal = 1;
+-        }
+-
+-        writeText(white, QByteArray::number(qBound(0, whiteVal, whiteMax)));
+-        if (!amber.isEmpty())
+-            writeText(amber, QByteArray::number(qBound(0, amberVal, amberMax)));
++        applyFrontlight(light, naturalLight);
+     }
+ 
+     void frontlightOff() override
+@@ -413,6 +400,53 @@ private:
+         qDebug() << "kindle: system frontlight level kept at" << savedWhite << "amber" << savedAmber;
+     }
+ 
++    // The level (0..24) that was on last, so a panel left dark by a previous run comes back usable.
++    QString rememberedLevelPath() const { return QString(CONF.cacheDir) + "frontlight.dat"; }
++
++    void applyFrontlight(int light, int naturalLight)
++    {
++        const QString white = whiteBrightnessNode();
++        const QString amber = amberBrightnessNode();
++        const int level = qBound(0, light, 24);
++        const int warmth = qBound(0, naturalLight, 24);
++        const int whiteMax = qMax(1, readInt(QFileInfo(white).absolutePath() + "/max_brightness", 2047));
++        const int amberMax = amber.isEmpty()
++                                 ? 0
++                                 : qMax(1, readInt(QFileInfo(amber).absolutePath() + "/max_brightness", 2047));
++
++        if (level == 0)
++        {
++            // Kindle behavior: brightness 0 turns BOTH the white and the amber LEDs off completely.
++            writeText(white, "0");
++            if (!amber.isEmpty())
++                writeText(amber, "0");
++            return;
++        }
++
++        writeText(rememberedLevelPath(), QByteArray::number(level));
++
++        // Perceptual gamma (~2.2) curve matching Kindle's 1..24 steps, so low levels are dim for night
++        // reading, and the total luminance stays steady while the warmth goes 0 (cool) to 24 (amber).
++        const double intensity = std::pow(static_cast<double>(level) / 24.0, 2.2);
++        const double warmRatio = amber.isEmpty() ? 0.0 : static_cast<double>(warmth) / 24.0;
++        const double coolRatio = 1.0 - warmRatio;
++
++        int whiteVal = static_cast<int>(std::lround(intensity * coolRatio * whiteMax));
++        int amberVal = static_cast<int>(std::lround(intensity * warmRatio * amberMax));
++        // Guarantee at least minimal visible illumination when level >= 1
++        if (whiteVal == 0 && amberVal == 0)
++        {
++            if (warmRatio >= 0.5 && !amber.isEmpty())
++                amberVal = 1;
++            else
++                whiteVal = 1;
++        }
++
++        writeText(white, QByteArray::number(qBound(0, whiteVal, whiteMax)));
++        if (!amber.isEmpty())
++            writeText(amber, QByteArray::number(qBound(0, amberVal, amberMax)));
++    }
++
+     mutable int savedWhite = -1;
+     mutable int savedAmber = -1;
+     bool frontlightInitialized = false;
+diff --git a/src/settings.cpp b/src/settings.cpp
+index 25724ba..1241192 100644
+--- a/src/settings.cpp
++++ b/src/settings.cpp
+@@ -15,6 +15,7 @@ void Settings::resetToDefaults()
+ {
+     lightValue = 0;
+     comflightValue = 0;
++    flashCadence = 4;
+     hideErrorMessages = false;
+     tabAdvance = Right;
+     swipeAdvance = Left;
+@@ -80,7 +81,8 @@ QDataStream &operator<<(QDataStream &str, const Settings &m)
+ {
+     str << m.lightValue << m.comflightValue << m.hideErrorMessages << m.tabAdvance << m.swipeAdvance
+         << m.buttonAdvance << m.mangaOrder << m.doublePageMode << m.trimPages << m.manhwaMode
+-        << m.enabledMangaSources << m.ditheringMode << m.standbyWhenIdle << m.sourcesRepository;
++        << m.enabledMangaSources << m.ditheringMode << m.standbyWhenIdle << m.sourcesRepository
++        << m.flashCadence;
+ 
+     return str;
+ }
+@@ -95,6 +97,8 @@ QDataStream &operator>>(QDataStream &str, Settings &m)
+     m.sourcesRepository.clear();
+     if (!str.atEnd())
+         str >> m.sourcesRepository;
++    if (!str.atEnd())
++        str >> m.flashCadence;
+ 
+     return str;
+ }
+diff --git a/src/settings.h b/src/settings.h
+index 355bdbd..9dfc8cc 100644
+--- a/src/settings.h
++++ b/src/settings.h
+@@ -35,6 +35,8 @@ public:
+     bool manhwaMode;
+     DitheringMode ditheringMode;
+     bool standbyWhenIdle;
++    // page sized partial refreshes between two flashing ones (the Kindle plugin's ghosting cadence)
++    int flashCadence;
+ 
+     // by the name of the source, the ones that aren't in it are enabled (see SourceRegistry)
+     QMap<QString, bool> enabledMangaSources;
+diff --git a/src/widgets/favoriteswidget.cpp b/src/widgets/favoriteswidget.cpp
+index 548f906..2094774 100644
+--- a/src/widgets/favoriteswidget.cpp
++++ b/src/widgets/favoriteswidget.cpp
+@@ -22,6 +22,62 @@ enum LibraryRoles
+     CoverRole,
+ };
+ 
++// The library grid shows this proxy: the model mirrors FavoritesManager (most recently read first)
++// and the proxy filters and sorts it without touching that order.
++class LibraryProxy : public QSortFilterProxyModel
++{
++public:
++    enum Filter
++    {
++        FilterAll = 0,
++        FilterUnread = 1,
++        FilterUpdated = 2,
++    };
++
++    explicit LibraryProxy(QObject *parent = nullptr) : QSortFilterProxyModel(parent) {}
++
++    void setFilterMode(int mode)
++    {
++        filterMode = mode;
++        invalidateFilter();
++    }
++
++    void setSortMode(int mode)
++    {
++        if (mode == 0)
++        {
++            // back to the source order: the most recently read first
++            sort(-1);
++            return;
++        }
++        setSortRole(mode == 1 ? Qt::DisplayRole : UnreadRole);
++        sort(0, mode == 1 ? Qt::AscendingOrder : Qt::DescendingOrder);
++    }
++
++protected:
++    bool filterAcceptsRow(int row, const QModelIndex &parent) const override
++    {
++        if (filterMode == FilterAll)
++            return true;
++        const QModelIndex idx = sourceModel()->index(row, 0, parent);
++        if (filterMode == FilterUnread)
++            return idx.data(UnreadRole).toInt() > 0;
++        return idx.data(UpdatedRole).toBool();
++    }
++
++    bool lessThan(const QModelIndex &left, const QModelIndex &right) const override
++    {
++        // titles: case insensitive, unlike the QVariant comparison of the base class
++        if (sortRole() == Qt::DisplayRole)
++            return QString::localeAwareCompare(left.data(Qt::DisplayRole).toString(),
++                                               right.data(Qt::DisplayRole).toString()) < 0;
++        return QSortFilterProxyModel::lessThan(left, right);
++    }
++
++private:
++    int filterMode = FilterAll;
++};
++
+ // Mihon-inspired high-contrast monochrome cover card delegate for E-Ink.
+ class LibraryCardDelegate : public QStyledItemDelegate
+ {
+@@ -122,6 +178,9 @@ FavoritesWidget::FavoritesWidget(QWidget *parent)
+       favoritesManager(nullptr),
+       ui(new Ui::FavoritesWidget),
+       model(new QStandardItemModel(this)),
++      proxy(nullptr),
++      filterIndex(0),
++      sortIndex(0),
+       built(false),
+       opening(false)
+ {
+@@ -180,7 +239,10 @@ void FavoritesWidget::setFavoritesManager(FavoritesManager *manager)
+ 
+ void FavoritesWidget::adjustUI()
+ {
+-    ui->listViewLibrary->setModel(model);
++    proxy = new LibraryProxy(this);
++    proxy->setDynamicSortFilter(true);
++    proxy->setSourceModel(model);
++    ui->listViewLibrary->setModel(proxy);
+     ui->listViewLibrary->setItemDelegate(new LibraryCardDelegate(ui->listViewLibrary));
+     ui->listViewLibrary->setSpacing(6);
+     activateScroller(ui->listViewLibrary);
+@@ -192,6 +254,11 @@ void FavoritesWidget::adjustUI()
+     ui->pushButtonBrowseSources->setFixedHeight(SIZES.buttonSize + 14);
+     ui->pushButtonLibraryPrev->setFixedHeight(SIZES.buttonSize + 6);
+     ui->pushButtonLibraryNext->setFixedHeight(SIZES.buttonSize + 6);
++    ui->pushButtonLibraryFilter->setProperty("type", "pager");
++    ui->pushButtonLibrarySort->setProperty("type", "pager");
++    ui->pushButtonLibraryFilter->setFixedHeight(SIZES.buttonSize + 6);
++    ui->pushButtonLibrarySort->setFixedHeight(SIZES.buttonSize + 6);
++    applyLibraryFilter();
+ 
+     ui->labelEmptyTitle->setStyleSheet(QStringLiteral("font-size: 11pt; font-weight: bold;"));
+     ui->labelEmptySubtitle->setStyleSheet(QStringLiteral("font-size: 8.5pt;"));
+@@ -339,16 +406,53 @@ int FavoritesWidget::findRow(const QString &key) const
+     return -1;
+ }
+ 
++void FavoritesWidget::on_pushButtonLibraryFilter_clicked()
++{
++    filterIndex = (filterIndex + 1) % 3;
++    applyLibraryFilter();
++}
++
++void FavoritesWidget::on_pushButtonLibrarySort_clicked()
++{
++    sortIndex = (sortIndex + 1) % 3;
++    applyLibraryFilter();
++}
++
++void FavoritesWidget::applyLibraryFilter()
++{
++    static const char *filterTexts[] = {"All", "Unread", "Updated"};
++    static const char *sortTexts[] = {"Recent", "Title", "Unread"};
++    ui->pushButtonLibraryFilter->setText(QString::fromLatin1(filterTexts[qBound(0, filterIndex, 2)]));
++    ui->pushButtonLibrarySort->setText(QString::fromLatin1(sortTexts[qBound(0, sortIndex, 2)]));
++
++    auto *libraryProxy = static_cast<LibraryProxy *>(proxy);
++    if (libraryProxy)
++    {
++        libraryProxy->setFilterMode(filterIndex);
++        libraryProxy->setSortMode(sortIndex);
++    }
++    updateEmptyAndPagination();
++}
++
+ void FavoritesWidget::updateEmptyAndPagination()
+ {
+-    const int count = model->rowCount();
++    const int total = model->rowCount();
++    const int count = proxy ? proxy->rowCount() : total;
+     const bool empty = count == 0;
++    ui->frameLibraryToolbar->setVisible(total > 0);
+     ui->frameEmptyLibrary->setVisible(empty);
+     ui->listViewLibrary->setVisible(!empty);
+ 
+     if (empty)
+     {
+         ui->frameLibraryPagination->hide();
++        // the browse button only makes sense when the library itself is empty, not a filter
++        ui->pushButtonBrowseSources->setVisible(total == 0);
++        if (total > 0)
++        {
++            ui->labelEmptyTitle->setText(QStringLiteral("Nothing in this filter"));
++            ui->labelEmptySubtitle->setText(QStringLiteral("Tap Filter or Sort above to change it"));
++        }
+         return;
+     }
+ 
+@@ -366,7 +470,8 @@ void FavoritesWidget::updateEmptyAndPagination()
+ 
+ void FavoritesWidget::on_listViewLibrary_clicked(const QModelIndex &index)
+ {
+-    const int row = index.row();
++    // the view shows the proxy, the managers are indexed like the source model
++    const int row = proxy ? proxy->mapToSource(index).row() : index.row();
+     if (opening || row < 0 || row >= favoritesManager->count())
+         return;
+ 
+diff --git a/src/widgets/favoriteswidget.h b/src/widgets/favoriteswidget.h
+index 7b4350d..38f886c 100644
+--- a/src/widgets/favoriteswidget.h
++++ b/src/widgets/favoriteswidget.h
+@@ -1,5 +1,6 @@
+ #pragma once
+ 
++#include <QSortFilterProxyModel>
+ #include <QStandardItemModel>
+ #include <QWidget>
+ 
+@@ -35,6 +36,8 @@ protected:
+ private slots:
+     void on_listViewLibrary_clicked(const QModelIndex &index);
+     void on_pushButtonBrowseSources_clicked();
++    void on_pushButtonLibraryFilter_clicked();
++    void on_pushButtonLibrarySort_clicked();
+     void on_pushButtonLibraryPrev_clicked();
+     void on_pushButtonLibraryNext_clicked();
+ 
+@@ -42,6 +45,10 @@ private:
+     FavoritesManager *favoritesManager;
+     Ui::FavoritesWidget *ui;
+     QStandardItemModel *model;
++    // filter and sort happen in the proxy, the model keeps the FavoritesManager order
++    QSortFilterProxyModel *proxy;
++    int filterIndex;
++    int sortIndex;
+ 
+     // the grid is built when it's shown the first time, then it follows the favorites
+     bool built;
+@@ -54,6 +61,7 @@ private:
+     void updateCard(int row);
+     void adjustUI();
+     void updateGridGeometry();
++    void applyLibraryFilter();
+     void updateEmptyAndPagination();
+ 
+     void setThumbnail(int row, const QImage &image);
+diff --git a/src/widgets/favoriteswidget.ui b/src/widgets/favoriteswidget.ui
+index d1420fe..b42cff2 100644
+--- a/src/widgets/favoriteswidget.ui
++++ b/src/widgets/favoriteswidget.ui
+@@ -29,6 +29,57 @@
+    <property name="bottomMargin">
+     <number>0</number>
+    </property>
++   <item>
++    <widget class="QFrame" name="frameLibraryToolbar">
++     <property name="frameShape">
++      <enum>QFrame::NoFrame</enum>
++     </property>
++     <layout class="QHBoxLayout" name="horizontalLayoutLibraryToolbar">
++      <property name="spacing">
++       <number>8</number>
++      </property>
++      <property name="leftMargin">
++       <number>10</number>
++      </property>
++      <property name="topMargin">
++       <number>6</number>
++      </property>
++      <property name="rightMargin">
++       <number>10</number>
++      </property>
++      <property name="bottomMargin">
++       <number>6</number>
++      </property>
++      <item>
++       <widget class="QPushButton" name="pushButtonLibraryFilter">
++        <property name="text">
++         <string>All</string>
++        </property>
++       </widget>
++      </item>
++      <item>
++       <widget class="QPushButton" name="pushButtonLibrarySort">
++        <property name="text">
++         <string>Recent</string>
++        </property>
++       </widget>
++      </item>
++      <item>
++       <spacer name="horizontalSpacerLibraryToolbar">
++        <property name="orientation">
++         <enum>Qt::Horizontal</enum>
++        </property>
++        <property name="sizeHint" stdset="0">
++         <size>
++          <width>40</width>
++          <height>20</height>
++         </size>
++        </property>
++       </spacer>
++      </item>
++     </layout>
++    </widget>
++   </item>
+    <item>
+     <widget class="QFrame" name="frameEmptyLibrary">
+      <property name="sizePolicy">
+diff --git a/src/widgets/mainwidget.cpp b/src/widgets/mainwidget.cpp
+index 29a41eb..6e49216 100644
+--- a/src/widgets/mainwidget.cpp
++++ b/src/widgets/mainwidget.cpp
+@@ -265,6 +265,9 @@ MainWidget::MainWidget(QWidget *parent)
+     QObject::connect(settingsDialog, &SettingsDialog::ditheringMethodChanged, this,
+                      &MainWidget::updateDitheringMode);
+ 
++    QObject::connect(settingsDialog, &SettingsDialog::flashCadenceChanged, this,
++                     [this]() { Device::get().setFlashCadence(core->settings.flashCadence); });
++
+     // after the settings dialog is gone
+     QObject::connect(settingsDialog, &SettingsDialog::sourcesRepositoryEditRequested, this,
+                      &MainWidget::editSourcesRepository, Qt::QueuedConnection);
+@@ -302,6 +305,13 @@ void MainWidget::adjustUI()
+     QSize screen = Device::get().screenSize();
+     if (screen.isValid())
+         this->resize(screen);
++
++    // ghosting cadence from the settings (every 2, 4, 8 or 16 page sized refreshes a flashing pass)
++    Device::get().setFlashCadence(core->settings.flashCadence);
++
++    // The Mihon convention: open on the Library when there is something in it, Browse otherwise.
++    if (core->favoritesManager->count() > 0)
++        setWidgetTab(FavoritesTab);
+ }
+ 
+ void MainWidget::updateNavBarState(WidgetTab tab)
+diff --git a/src/widgets/settingsdialog.cpp b/src/widgets/settingsdialog.cpp
+index af9a8f0..6bf2529 100644
+--- a/src/widgets/settingsdialog.cpp
++++ b/src/widgets/settingsdialog.cpp
+@@ -76,6 +76,14 @@ void SettingsDialog::resetUI()
+ 
+     ui->comboBoxMangaOrder->setCurrentIndex(settings->mangaOrder);
+ 
++    // the choices are 2, 4, 8 and 16 (see updateSettings); anything else falls back to 4
++    const int cadences[] = {2, 4, 8, 16};
++    int cadenceIndex = 1;
++    for (int i = 0; i < 4; i++)
++        if (cadences[i] == settings->flashCadence)
++            cadenceIndex = i;
++    ui->comboBoxFlashCadence->setCurrentIndex(cadenceIndex);
++
+     // a url has no spaces where it could wrap
+     auto repository = settings->sourcesRepositoryUrl().replace("/", "/\u200B");
+     ui->labelSourcesRepository->setText(settings->sourcesRepository.isEmpty() ? repository + " (default)"
+@@ -107,6 +115,13 @@ void SettingsDialog::updateSettings()
+     settings->swipeAdvance = static_cast<AdvancePageGestureDirection>(ui->comboBoxSwipe->currentIndex());
+     settings->buttonAdvance = static_cast<AdvancePageHWButton>(ui->comboBoxHWButton->currentIndex());
+ 
++    const int cadences[] = {2, 4, 8, 16};
++    const int oldFlashCadence = settings->flashCadence;
++    settings->flashCadence = cadences[qBound(0, ui->comboBoxFlashCadence->currentIndex(), 3)];
++
++    if (oldFlashCadence != settings->flashCadence)
++        emit flashCadenceChanged();
++
+     auto oldMangaOrder = settings->mangaOrder;
+     settings->mangaOrder = static_cast<MangaOrderMethod>(ui->comboBoxMangaOrder->currentIndex());
+ 
+diff --git a/src/widgets/settingsdialog.h b/src/widgets/settingsdialog.h
+index a33dc0a..074882d 100644
+--- a/src/widgets/settingsdialog.h
++++ b/src/widgets/settingsdialog.h
+@@ -28,6 +28,7 @@ public:
+ signals:
+     void mangaOrderMethodChanged();
+     void ditheringMethodChanged();
++    void flashCadenceChanged();
+     // the dialog closed for it
+     void sourcesRepositoryEditRequested();
+ 
+diff --git a/src/widgets/settingsdialog.ui b/src/widgets/settingsdialog.ui
+index 145307f..a58e843 100644
+--- a/src/widgets/settingsdialog.ui
++++ b/src/widgets/settingsdialog.ui
+@@ -286,6 +286,60 @@ very long pages (requires clear cache)</string>
+          </item>
+         </layout>
+        </item>
++       <item>
++        <layout class="QHBoxLayout" name="horizontalLayoutCadence">
++         <item>
++          <widget class="QLabel" name="labelFlashCadence">
++           <property name="text">
++            <string>Full refresh every:</string>
++           </property>
++          </widget>
++         </item>
++         <item>
++          <widget class="QComboBox" name="comboBoxFlashCadence">
++           <property name="sizePolicy">
++            <sizepolicy hsizetype="Expanding" vsizetype="Fixed">
++             <horstretch>0</horstretch>
++             <verstretch>0</verstretch>
++            </sizepolicy>
++           </property>
++           <item>
++            <property name="text">
++             <string>2 pages</string>
++            </property>
++           </item>
++           <item>
++            <property name="text">
++             <string>4 pages</string>
++            </property>
++           </item>
++           <item>
++            <property name="text">
++             <string>8 pages</string>
++            </property>
++           </item>
++           <item>
++            <property name="text">
++             <string>16 pages</string>
++            </property>
++           </item>
++          </widget>
++         </item>
++         <item>
++          <spacer name="horizontalSpacerCadence">
++           <property name="orientation">
++            <enum>Qt::Horizontal</enum>
++           </property>
++           <property name="sizeHint" stdset="0">
++            <size>
++             <width>40</width>
++             <height>20</height>
++            </size>
++           </property>
++          </spacer>
++         </item>
++        </layout>
++       </item>
+        <item>
+         <layout class="QHBoxLayout" name="horizontalLayout_3">
+          <item>
+-- 
+2.34.1
+

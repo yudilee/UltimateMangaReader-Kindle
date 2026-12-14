@@ -187,6 +187,12 @@ QFunctionPointer KoboPlatformIntegration::platformFunction(const QByteArray &fun
         return QFunctionPointer(getKoboDeviceDescriptorStatic);
     else if (function == KoboPlatformFunctions::testInternetConnectionIdentifier())
         return QFunctionPointer(testInternetConnectionStatic);
+    else if (function == QByteArrayLiteral("kindleSetFlashCadence"))
+        return QFunctionPointer(setFlashCadenceStatic);
+    else if (function == QByteArrayLiteral("kindleSetFastRefresh"))
+        return QFunctionPointer(setFastRefreshStatic);
+    else if (function == QByteArrayLiteral("kindleSetDithering"))
+        return QFunctionPointer(setDitheringStatic);
     else if (function == KoboPlatformFunctions::enableWiFiConnectionIdentifier())
         return QFunctionPointer(enableWiFiConnectionStatic);
     else if (function == KoboPlatformFunctions::disableWiFiConnectionIdentifier())
@@ -225,6 +231,32 @@ void KoboPlatformIntegration::setFullScreenRefreshModeStatic(WaveForm waveform)
         static_cast<KoboPlatformIntegration *>(QGuiApplicationPrivate::platformIntegration());
 
     self->m_primaryScreen->setFullScreenRefreshMode(waveform);
+}
+
+void KoboPlatformIntegration::setFlashCadenceStatic(int updates)
+{
+    KoboPlatformIntegration *self =
+        static_cast<KoboPlatformIntegration *>(QGuiApplicationPrivate::platformIntegration());
+
+    self->m_primaryScreen->setFlashCadence(updates);
+}
+
+void KoboPlatformIntegration::setFastRefreshStatic(int fast)
+{
+    KoboPlatformIntegration *self =
+        static_cast<KoboPlatformIntegration *>(QGuiApplicationPrivate::platformIntegration());
+
+    // While a page is dragged, full screen passes use A2: much faster than a flashing GC16, and the
+    // update after the drag is a full flashing pass that clears the ghost it leaves (doManualRefresh).
+    self->m_primaryScreen->setFullScreenRefreshMode(fast ? WaveForm_A2 : WaveForm_GC16);
+}
+
+void KoboPlatformIntegration::setDitheringStatic(int enabled)
+{
+    KoboPlatformIntegration *self =
+        static_cast<KoboPlatformIntegration *>(QGuiApplicationPrivate::platformIntegration());
+
+    self->m_primaryScreen->enableDithering(enabled != 0, false);
 }
 
 void KoboPlatformIntegration::clearScreenStatic(bool waitForCompleted)

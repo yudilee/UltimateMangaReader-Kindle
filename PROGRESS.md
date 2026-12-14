@@ -327,3 +327,32 @@ Terverifikasi:
    ~22% PWM). Kalau terasa terlalu gelap, turunkan eksponennya (~1.6) atau pakai linier.
 3. Cover yang hilang memicu satu unduhan per item saat Library tampil; biasanya hanya beberapa
    favorit, tapi setelah impor besar bisa banyak sekaligus.
+
+## 20. Sesi 13 (14 Des): permintaan "fix all" (patch 0006)
+
+Dikerjakan dan sudah di-deploy (app md5 `fea0df14`, plugin 13:43, keduanya terverifikasi di kartu):
+
+1. **Layar tidak pernah tertinggal gelap.** Level 0 mematikan kedua LED; dulu nilai 0 tersimpan dan
+   saat start "pertahankan level sistem" = 0 → panel hitam, slider tak terlihat. Sekarang level
+   terakhir yang menyala disimpan di `cache/frontlight.dat` dan dipulihkan bila panel mati saat
+   start. 0 tetap boleh dalam satu sesi.
+2. **Library: filter + sort.** `QSortFilterProxyModel` antara model dan grid: filter All/Unread/
+   Updated, sort Recent/Title/Unread; dua tombol ringkas di toolbar atas grid (mengganti teksnya
+   sendiri), dan grid kosong karena filter menampilkan pesan (bukan tombol Browse Sources).
+3. **Cadence flashing bisa diatur.** Setting baru (2/4/8/16) di dialog Settings → `Device::
+   setFlashCadence()` → `doManualRefresh()` di plugin.
+4. **Hook platform yang mati dibetulkan.** `device_kindle.cpp` memanggil `kindleSetFastRefresh` dan
+   `kindleSetDithering` lewat `QGuiApplication::platformFunction`, tapi plugin tidak pernah
+   mengimplementasikannya — jadi `setFastRefresh()`/`setDithering()` selama ini no-op (A2 saat drag
+   tidak pernah aktif). Plugin kini menjawab `kindleSetFastRefresh`, `kindleSetDithering`, dan
+   `kindleSetFlashCadence`.
+5. **Mulai di tab Library** bila ada favorit (konvensi Mihon), selain itu Browse.
+
+**Sengaja ditunda** (bukan lupa):
+
+- **Kontras/gamma slider**: butuh jalur invalidasi cache gambar yang benar (LUT diterapkan sekali per
+  halaman); lebih baik dikerjakan sambil ada perangkat untuk menilai hasilnya, karena nilai yang
+  salah justru membuat halaman lebih buruk.
+- **Pencarian lintas sumber**: diblokir di submodule sumber (hanya comick/common punya `search`).
+- **Blit langsung ke framebuffer**: ditolak — fb PW5 double-buffered, penulisan langsung pernah
+  menghasilkan layar hitam (tercatat di `kobofbscreen.cpp`), dan refresh panel (~300 ms) mendominasi.

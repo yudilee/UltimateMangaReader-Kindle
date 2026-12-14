@@ -45,6 +45,11 @@ private:
     static bool isBatteryChargingStatic();
     static void setFrontlightLevelStatic(int val, int temp);
     static void setFullScreenRefreshModeStatic(WaveForm waveform);
+    // The Kindle port's hooks (device_kindle.cpp resolves them by name): the cadence of the full
+    // flashing passes, the fast waveform while a page is dragged, and software dithering on/off.
+    static void setFlashCadenceStatic(int updates);
+    static void setFastRefreshStatic(int fast);
+    static void setDitheringStatic(int enabled);
     static void clearScreenStatic(bool waitForCompleted);
     static void enableDitheringStatic(bool softwareDithering, bool hardwareDithering);
     static void doManualRefreshStatic(QRect region);

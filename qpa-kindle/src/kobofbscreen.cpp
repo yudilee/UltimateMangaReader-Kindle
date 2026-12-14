@@ -480,13 +480,14 @@ void KoboFbScreen::doManualRefresh(const QRect &region)
         // A page image covers a good part of the panel, and those are the updates that leave the
         // previous page behind as a faint copy. Two things keep that in check without giving up the
         // speed of a partial update: page sized updates use full grayscale GC16 instead of REAGL
-        // (which is tuned for text on white and leaves grey residue under images), and every fourth
-        // of them is a flashing pass that clears the panel (the e-reader convention).
+        // (which is tuned for text on white and leaves grey residue under images), and every
+        // mFlashCadence-th of them is a flashing pass that clears the panel (the e-reader convention;
+        // the app sets the cadence from its settings).
         const bool content = area > screenArea / 8;
         bool flash = bigChange || firstFrame;
         if (flash)
             mContentUpdates = 0;
-        else if (content && ++mContentUpdates >= 4)
+        else if (content && ++mContentUpdates >= mFlashCadence)
         {
             flash = true;
             mContentUpdates = 0;
