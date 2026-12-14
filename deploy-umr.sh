@@ -35,14 +35,15 @@ fi
 # Only what this script owns is replaced. bin/cache (the installed sources, the manga lists, the
 # downloaded pages) and bin/screensavers are the app's data: a plain rm -rf of the bundle threw them
 # away on every deploy.
-rm -rf "$DEST/lib" "$DEST/qt" "$DEST/plugins" "$DEST/fonts" "$DEST/certs" "$DEST/sources"
+rm -rf "$DEST/lib" "$DEST/qt" "$DEST/plugins" "$DEST/fonts" "$DEST/certs" "$DEST/bin/sources" \
+       "$DEST/sources"
 rm -f "$DEST/config.xml" "$DEST/menu.json"
 mkdir -p "$DEST/bin"
 rm -f "$DEST/bin/UltimateMangaReader" "$DEST/bin/painttest" "$DEST/bin/fjclear" \
       "$DEST/bin/run-umr.sh" "$DEST/bin/run-reader.sh" "$DEST/bin/run-painttest.sh" \
       "$DEST/bin/run-reader-stopui.sh" "$DEST/bin/run-reader-keepui.sh"
 mkdir -p "$DEST/bin" "$DEST/lib" "$DEST/plugins/platforms" "$DEST/plugins/imageformats" \
-         "$DEST/plugins/tls" "$DEST/plugins/iconengines" "$DEST/sources" "$DEST/fonts" \
+         "$DEST/plugins/tls" "$DEST/plugins/iconengines" "$DEST/bin/sources" "$DEST/fonts" \
          "$DEST/qt/lib" "$DEST/qt/lib/fonts" "$DEST/qt/plugins" "$DEST/certs"
 
 # --- Qt: only the shared objects and the plugins this app loads
@@ -83,7 +84,11 @@ chmod +x "$DEST/bin/painttest"
 [ -x "$ROOT/fjclear/fjclear" ] || die "missing $ROOT/fjclear/fjclear (build it first)"
 cp -a "$ROOT/fjclear/fjclear" "$DEST/bin/fjclear"
 chmod +x "$DEST/bin/fjclear"
-cp -a "$SRC"/. "$DEST/sources/"
+# The app reads its bundled sources from <exe dir>/sources (CONF.sourcesDir), and installs the newer
+# entries of that index into bin/cache/sources on start. They used to be copied to $DEST/sources, one
+# level too high, so the app only ever ran the ones it downloaded from the repository.
+mkdir -p "$DEST/bin/sources"
+cp -a "$SRC"/. "$DEST/bin/sources/"
 
 # --- CA bundle: Qt here ships no lib/ssl_certs, and UMR loads <dir>/cacert.pem itself
 if [ -f /etc/ssl/certs/ca-certificates.crt ]; then
@@ -152,7 +157,7 @@ done
 # the device (an app that cannot start, or a launcher step that silently does nothing)
 for f in bin/UltimateMangaReader bin/fjclear bin/painttest bin/run-umr.sh bin/run-reader.sh \
          plugins/platforms/libkindle.so qt/lib/libQt6Core.so.6 qt/lib/libQt6Widgets.so.6 \
-         certs/cacert.pem sources/index.yaml menu.json config.xml; do
+         certs/cacert.pem bin/sources/index.yaml menu.json config.xml; do
     [ -e "$DEST/$f" ] || die "$f did not end up in the bundle"
 done
 [ -n "$(ls -A "$DEST/fonts" 2>/dev/null)" ] || die "no font in $DEST/fonts, the UI would be empty"

@@ -480,3 +480,20 @@ Dikirim (sumber 3.3/3.3/3.2, terpasang otomatis saat start berikutnya):
 
 Cara cek: Update Manga Lists dengan hanya ketiga sumber itu dicentang, lalu
 `grep -i "sitemap:\|list failed\|search failed\|answered with a web page" umr.log`.
+
+## 27. Sesi 18c (14 Des): deploy selama ini mengirim sumber ke direktori yang salah
+
+Ditemukan saat memverifikasi hasil deploy: aplikasi membaca sumber bawaan dari
+`<direktori exe>/sources/` (`CONF.sourcesDir = applicationDirPath() + "/sources/"`, yaitu
+`bin/sources/`), sedangkan `deploy-umr.sh` menyalinnya ke `$DEST/sources/` — **satu tingkat terlalu
+tinggi**. Akibatnya `installBundled()` tidak pernah menemukan `index.yaml` bawaan dan aplikasi
+selalu memakai salinan yang dulu diunduh dari repository (`bin/cache/sources`). Semua perubahan
+sumber yang pernah saya buat (diagnostik, header) **tidak pernah sampai ke perangkat**.
+
+Perbaikan: deploy kini menghapus/menulis `$DEST/bin/sources` (dan membersihkan `$DEST/sources`
+lama), serta memverifikasi `bin/sources/index.yaml`. Karena versi di index bawaan naik
+(mangadex 3.3, comick 3.3, mangakakalot 3.2), `installBundled()` akan memasang entry yang lebih baru
+ke `bin/cache/sources` pada start berikutnya — tanpa perlu menghapus cache.
+
+Deploy ulang 15:13 terverifikasi: `bin/sources/index.yaml` berisi versi baru, header Accept/Referer/UA
+ada di yaml, dan `mangakakalot.lua` memuat logging sitemap.
