@@ -1,0 +1,2204 @@
+From 056fdfcf5c33b7b95b01db26ac960440ab0b3189 Mon Sep 17 00:00:00 2001
+From: yudilee <yudi@hartonomotor-group.com>
+Date: Mon, 14 Dec 2026 20:54:55 +0700
+Subject: [PATCH] Mihon-style multi-source browse and language grouping, cover
+ fallbacks
+
+- Browse: the 18 item strip becomes a source picker button ([ Source [LANG] v ]), an All button and
+  a refresh button; the picker groups by language with All/EN/ID pills, pinned sources, cached title
+  counts, pin toggles and pagination, and 'update' now updates just the current source.
+- Update dialog: quick select (None/Missing/EN/ID/All), defaults to Missing, language tags and
+  cached counts per row, grouped by language, and openForSource() for the one tap update.
+- Sources: language metadata through MangaSourceBase/LuaSource, pinnedSources in the settings,
+  SourceRegistry exposes the languages.
+- Covers: an http:// cover url also tries its https:// form (isp port 80 hijacking), and a cached
+  manga whose signed cover url fails refreshes its info once (guarded by runningUpdates, and the
+  update path never recurses).
+---
+ eink.qss                               |  20 +-
+ sources                                |   2 +-
+ src/mangarepository.cpp                |  28 +-
+ src/mangasources/luasource.cpp         |   3 +
+ src/mangasources/mangasourcebase.h     |   2 +
+ src/settings.cpp                       |   6 +-
+ src/settings.h                         |   2 +
+ src/sourcelistmodel.cpp                |  42 +-
+ src/sourcelistmodel.h                  |   4 +
+ src/sourceregistry.cpp                 |  42 ++
+ src/sourceregistry.h                   |   5 +
+ src/widgets/homewidget.cpp             | 446 +++++++++++++--
+ src/widgets/homewidget.h               |  29 +-
+ src/widgets/homewidget.ui              | 739 ++++++++++++++++---------
+ src/widgets/mainwidget.cpp             |   4 +-
+ src/widgets/sourcechecklist.cpp        |  88 ++-
+ src/widgets/sourcechecklist.h          |   3 +
+ src/widgets/updatemangalistsdialog.cpp |  87 ++-
+ src/widgets/updatemangalistsdialog.h   |  10 +-
+ 19 files changed, 1204 insertions(+), 358 deletions(-)
+
+diff --git a/eink.qss b/eink.qss
+index 59dd603..63617cb 100644
+--- a/eink.qss
++++ b/eink.qss
+@@ -99,11 +99,29 @@ QFrame#frameButtons
+     border-top: 2px solid black;
+ }
+ 
+-QFrame#framePagination, QFrame#frameLibraryPagination
++QFrame#framePagination, QFrame#frameLibraryPagination, QFrame#frameSourcePagination
+ {
+     border-top: 1px solid black;
+ }
+ 
++QFrame#frameBrowseBar
++{
++    border-bottom: 1px solid black;
++    background: white;
++}
++
++QFrame#frameLangFilter
++{
++    border-bottom: 1px solid #cccccc;
++    background: white;
++}
++
++QListView#listViewSourcePicker
++{
++    border: none;
++    background: white;
++}
++
+ QListView#listViewLibrary
+ {
+     border: none;
+diff --git a/sources b/sources
+index 8b2c13c..eb480d5 160000
+--- a/sources
++++ b/sources
+@@ -1 +1 @@
+-Subproject commit 8b2c13cba01dc9482b32d5bbcc6737d91174c92f
++Subproject commit eb480d5144e55ab837c0b80880bdccd459947b20
+diff --git a/src/mangarepository.cpp b/src/mangarepository.cpp
+index 49c1bbd..a53f8a9 100644
+--- a/src/mangarepository.cpp
++++ b/src/mangarepository.cpp
+@@ -349,10 +349,25 @@ Task<> MangaRepository::downloadCover(QSharedPointer<MangaInfo> info, QStringLis
+         }
+     }
+ 
+-    QStringList urls{info->coverUrl};
++    QStringList urls;
++    auto addCoverCandidate = [&urls](const QString &u)
++    {
++        if (u.isEmpty())
++            return;
++        if (!urls.contains(u))
++            urls.append(u);
++        // Plain HTTP cover hosts (e.g. fmcdn.mangahere.com) are prone to ISP port-80 hijacking
++        // or connection-refused errors; try the HTTPS URL as well before giving up.
++        if (u.startsWith(QLatin1String("http://"), Qt::CaseInsensitive))
++        {
++            const QString httpsUrl = QStringLiteral("https://") + u.mid(7);
++            if (!urls.contains(httpsUrl))
++                urls.append(httpsUrl);
++        }
++    };
++    addCoverCandidate(info->coverUrl);
+     for (const auto &url : std::as_const(fallbackUrls))
+-        if (!url.isEmpty() && !urls.contains(url))
+-            urls.append(url);
++        addCoverCandidate(url);
+ 
+     // Download next to the cover and only move it into place once it is a valid image: a refresh
+     // that fails (expired ttl, 404, an HTML error page) must not throw away a cover that works.
+@@ -397,6 +412,13 @@ Task<> MangaRepository::downloadCover(QSharedPointer<MangaInfo> info, QStringLis
+         }
+     }
+     qDebug() << "Cover download failed for" << info->title << "url:" << info->coverUrl;
++
++    // Signed cover URLs (e.g. MangaHere ?token=...&ttl=...) expire on cached manga: fetch fresh info once.
++    if (!updateCover && runningUpdates.find(info.get()) == runningUpdates.end())
++    {
++        qDebug() << "Refreshing info for expired cover URL:" << info->title;
++        updateInfo(info, true);
++    }
+ }
+ 
+ // The page files of a chapter start with the hash of its url.
+diff --git a/src/mangasources/luasource.cpp b/src/mangasources/luasource.cpp
+index ea029fe..7049ecf 100644
+--- a/src/mangasources/luasource.cpp
++++ b/src/mangasources/luasource.cpp
+@@ -558,6 +558,9 @@ Result<QSharedPointer<LuaSource>> LuaSource::load(NetworkManager *networkManager
+     source->id = id;
+     source->name = definition.value("name").toString();
+     source->baseUrl = definition.value("baseUrl").toString();
++    const QString lang = definition.value("language").toString().trimmed().toLower();
++    if (!lang.isEmpty())
++        source->language = lang;
+     if (source->name.isEmpty() || source->baseUrl.isEmpty())
+         return Err(Error::Parse, QString("%1: name and baseUrl are required.").arg(definitionName));
+     if (dir.exists(id + ".png"))
+diff --git a/src/mangasources/mangasourcebase.h b/src/mangasources/mangasourcebase.h
+index 663b27d..6793e87 100644
+--- a/src/mangasources/mangasourcebase.h
++++ b/src/mangasources/mangasourcebase.h
+@@ -59,6 +59,8 @@ public:
+     virtual ~MangaSourceBase() = default;
+ 
+     QString name;
++    // ISO 639-1 code (e.g. "en", "id"), defaults to "en"
++    QString language = QStringLiteral("en");
+     // the urls of a manga list without absolute urls are relative to it
+     QString baseUrl;
+     // its logo, an image file (empty: none)
+diff --git a/src/settings.cpp b/src/settings.cpp
+index 2c8d22b..97a2ac9 100644
+--- a/src/settings.cpp
++++ b/src/settings.cpp
+@@ -32,6 +32,7 @@ void Settings::resetToDefaults()
+     ditheringMode = SWDithering;
+     standbyWhenIdle = false;
+     enabledMangaSources.clear();
++    pinnedSources.clear();
+     sourcesRepository.clear();
+ }
+ 
+@@ -87,7 +88,8 @@ QDataStream &operator<<(QDataStream &str, const Settings &m)
+     str << m.lightValue << m.comflightValue << m.hideErrorMessages << m.tabAdvance << m.swipeAdvance
+         << m.buttonAdvance << m.mangaOrder << m.doublePageMode << m.trimPages << m.manhwaMode
+         << m.enabledMangaSources << m.ditheringMode << m.standbyWhenIdle << m.sourcesRepository
+-        << m.flashCadence << m.pageGamma << m.readerFooter << m.proxy << m.dohEnabled << m.dohServer;
++        << m.flashCadence << m.pageGamma << m.readerFooter << m.proxy << m.dohEnabled << m.dohServer
++        << m.pinnedSources;
+ 
+     return str;
+ }
+@@ -114,6 +116,8 @@ QDataStream &operator>>(QDataStream &str, Settings &m)
+         str >> m.dohEnabled;
+     if (!str.atEnd())
+         str >> m.dohServer;
++    if (!str.atEnd())
++        str >> m.pinnedSources;
+ 
+     return str;
+ }
+diff --git a/src/settings.h b/src/settings.h
+index 9feba7b..0a077e3 100644
+--- a/src/settings.h
++++ b/src/settings.h
+@@ -44,6 +44,8 @@ public:
+ 
+     // by the name of the source, the ones that aren't in it are enabled (see SourceRegistry)
+     QMap<QString, bool> enabledMangaSources;
++    // pinned source names floated to the top of the Browse source picker
++    QStringList pinnedSources;
+ 
+     // the repository of the sources (the directory of its index.yaml), empty: the default one
+     QString sourcesRepository;
+diff --git a/src/sourcelistmodel.cpp b/src/sourcelistmodel.cpp
+index 954bf74..043e18a 100644
+--- a/src/sourcelistmodel.cpp
++++ b/src/sourcelistmodel.cpp
+@@ -44,6 +44,8 @@ QVariant SourceListModel::data(const QModelIndex &index, int role) const
+         case Qt::DisplayRole:
+         case NameRole:
+             return name;
++        case LanguageRole:
++            return sources->languageOf(name);
+         case Qt::CheckStateRole:
+             return isChecked(name) ? Qt::Checked : Qt::Unchecked;
+         default:
+@@ -90,7 +92,45 @@ void SourceListModel::selectAll()
+         return;
+ 
+     unselected.clear();
+-    emit dataChanged(index(0), index(names.size() - 1), {Qt::CheckStateRole});
++    if (!names.isEmpty())
++        emit dataChanged(index(0), index(names.size() - 1), {Qt::CheckStateRole});
++}
++
++void SourceListModel::selectNone()
++{
++    if (mode != SelectSources)
++        return;
++
++    for (const auto &name : std::as_const(names))
++        unselected.insert(name);
++    if (!names.isEmpty())
++        emit dataChanged(index(0), index(names.size() - 1), {Qt::CheckStateRole});
++}
++
++void SourceListModel::selectOnly(const QStringList &onlyNames)
++{
++    if (mode != SelectSources)
++        return;
++
++    unselected.clear();
++    for (const auto &name : std::as_const(names))
++        if (!onlyNames.contains(name))
++            unselected.insert(name);
++    if (!names.isEmpty())
++        emit dataChanged(index(0), index(names.size() - 1), {Qt::CheckStateRole});
++}
++
++void SourceListModel::selectByLanguage(const QString &lang)
++{
++    if (mode != SelectSources)
++        return;
++
++    unselected.clear();
++    for (const auto &name : std::as_const(names))
++        if (sources->languageOf(name) != lang)
++            unselected.insert(name);
++    if (!names.isEmpty())
++        emit dataChanged(index(0), index(names.size() - 1), {Qt::CheckStateRole});
+ }
+ 
+ QStringList SourceListModel::checkedNames() const
+diff --git a/src/sourcelistmodel.h b/src/sourcelistmodel.h
+index 5562923..7c5084a 100644
+--- a/src/sourcelistmodel.h
++++ b/src/sourcelistmodel.h
+@@ -21,6 +21,7 @@ public:
+     enum Roles
+     {
+         NameRole = Qt::UserRole + 1,
++        LanguageRole,
+     };
+ 
+     SourceListModel(SourceRegistry *sources, Mode mode, QObject *parent = nullptr);
+@@ -33,6 +34,9 @@ public:
+     void setChecked(const QString &name, bool checked);
+     // SelectSources: checks all of them.
+     void selectAll();
++    void selectNone();
++    void selectOnly(const QStringList &onlyNames);
++    void selectByLanguage(const QString &lang);
+     // In the order of the list.
+     QStringList checkedNames() const;
+ 
+diff --git a/src/sourceregistry.cpp b/src/sourceregistry.cpp
+index 3f05868..2e2c240 100644
+--- a/src/sourceregistry.cpp
++++ b/src/sourceregistry.cpp
+@@ -115,6 +115,48 @@ void SourceRegistry::setEnabled(const QString &name, bool enabled)
+         setCurrent({});
+ }
+ 
++QString SourceRegistry::languageOf(const QString &name) const
++{
++    auto s = source(name);
++    return s && !s->language.isEmpty() ? s->language : QStringLiteral("en");
++}
++
++QStringList SourceRegistry::languages() const
++{
++    QStringList found;
++    for (const auto &name : enabledNames())
++    {
++        const QString lang = languageOf(name);
++        if (!found.contains(lang))
++            found.append(lang);
++    }
++
++    QStringList ordered;
++    for (const QString &preferred : {QStringLiteral("en"), QStringLiteral("id")})
++        if (found.removeOne(preferred))
++            ordered.append(preferred);
++    found.sort();
++    ordered.append(found);
++    return ordered;
++}
++
++bool SourceRegistry::isPinned(const QString &name) const
++{
++    return settings->pinnedSources.contains(name);
++}
++
++void SourceRegistry::togglePinned(const QString &name)
++{
++    if (name.isEmpty())
++        return;
++    if (settings->pinnedSources.contains(name))
++        settings->pinnedSources.removeAll(name);
++    else
++        settings->pinnedSources.append(name);
++    settings->scheduleSerialize();
++    emit sourcesChanged();
++}
++
+ void SourceRegistry::setCurrent(const QString &name)
+ {
+     currentName = name;
+diff --git a/src/sourceregistry.h b/src/sourceregistry.h
+index 29a87a8..6a4e819 100644
+--- a/src/sourceregistry.h
++++ b/src/sourceregistry.h
+@@ -34,6 +34,11 @@ public:
+     QStringList enabledNames() const;
+     void setEnabled(const QString &name, bool enabled);
+ 
++    QString languageOf(const QString &name) const;
++    QStringList languages() const;
++    bool isPinned(const QString &name) const;
++    void togglePinned(const QString &name);
++
+     // Empty if none is chosen.
+     QString current() const { return currentName; }
+     void setCurrent(const QString &name);
+diff --git a/src/widgets/homewidget.cpp b/src/widgets/homewidget.cpp
+index 20aa60a..e9ffdfa 100644
+--- a/src/widgets/homewidget.cpp
++++ b/src/widgets/homewidget.cpp
+@@ -1,14 +1,136 @@
+ #include "homewidget.h"
+ 
++#include <QMouseEvent>
++#include <QPainter>
++#include <QStyle>
++#include <QStyledItemDelegate>
++
+ #include "ui_homewidget.h"
+ #include "widgetutils.h"
+ 
++namespace
++{
++enum PickerRoles
++{
++    PickerNameRole = Qt::UserRole + 1,
++    PickerHeaderRole,
++    PickerLangRole,
++    PickerCountRole,
++    PickerPinnedRole,
++    PickerSelectedRole,
++};
++
++constexpr int kPinHitboxWidth = 64;
++
++QString languageDisplayName(const QString &lang)
++{
++    if (lang == QLatin1String("en"))
++        return QStringLiteral("English");
++    if (lang == QLatin1String("id"))
++        return QStringLiteral("Indonesia");
++    return lang.toUpper();
++}
++
++class SourcePickerDelegate : public QStyledItemDelegate
++{
++public:
++    explicit SourcePickerDelegate(QObject *parent = nullptr) : QStyledItemDelegate(parent) {}
++
++    QSize sizeHint(const QStyleOptionViewItem &, const QModelIndex &index) const override
++    {
++        return index.data(PickerHeaderRole).toBool() ? QSize(100, 38) : QSize(100, 68);
++    }
++
++    void paint(QPainter *painter, const QStyleOptionViewItem &option, const QModelIndex &index) const override
++    {
++        painter->save();
++        painter->setRenderHint(QPainter::Antialiasing, true);
++
++        const QRect r = option.rect;
++        if (index.data(PickerHeaderRole).toBool())
++        {
++            painter->fillRect(r, QColor(242, 242, 242));
++            painter->setPen(QPen(Qt::black, 1));
++            painter->drawLine(r.bottomLeft(), r.bottomRight());
++
++            QFont hf = option.font;
++            hf.setPointSizeF(7.5);
++            hf.setBold(true);
++            painter->setFont(hf);
++            painter->setPen(Qt::black);
++            painter->drawText(r.adjusted(14, 0, -14, 0), Qt::AlignVCenter | Qt::AlignLeft,
++                              index.data(Qt::DisplayRole).toString().toUpper());
++            painter->restore();
++            return;
++        }
++
++        const bool selected = index.data(PickerSelectedRole).toBool();
++        painter->fillRect(r, selected ? Qt::black : Qt::white);
++        painter->setPen(QPen(QColor(210, 210, 210), 1));
++        painter->drawLine(r.bottomLeft(), r.bottomRight());
++
++        const QColor fg = selected ? Qt::white : Qt::black;
++        const QColor subFg = selected ? QColor(220, 220, 220) : QColor(90, 90, 90);
++
++        // Source icon / monogram
++        const int iconSize = 44;
++        const QRect iconRect(r.left() + 14, r.top() + (r.height() - iconSize) / 2, iconSize, iconSize);
++        const QIcon icon = index.data(Qt::DecorationRole).value<QIcon>();
++        icon.paint(painter, iconRect, Qt::AlignCenter);
++
++        // Right-aligned pin toggle ★ / ☆
++        const QRect pinRect(r.right() - kPinHitboxWidth, r.top(), kPinHitboxWidth, r.height());
++        QFont pf = option.font;
++        pf.setPointSizeF(11.0);
++        painter->setFont(pf);
++        painter->setPen(fg);
++        const bool pinned = index.data(PickerPinnedRole).toBool();
++        painter->drawText(pinRect, Qt::AlignCenter, pinned ? QStringLiteral("★") : QStringLiteral("☆"));
++
++        // Source name + [LANG] + cached title count
++        const int textLeft = iconRect.right() + 14;
++        const int textRight = pinRect.left() - 8;
++        const QRect nameRect(textLeft, r.top() + 8, qMax(40, textRight - textLeft), 28);
++        QFont nf = option.font;
++        nf.setPointSizeF(8.5);
++        nf.setBold(true);
++        painter->setFont(nf);
++        painter->setPen(fg);
++        const QString nameText = QStringLiteral("%1  [%2]")
++                                     .arg(index.data(Qt::DisplayRole).toString(),
++                                          index.data(PickerLangRole).toString().toUpper());
++        painter->drawText(nameRect, Qt::AlignVCenter | Qt::AlignLeft,
++                          QFontMetrics(nf).elidedText(nameText, Qt::ElideRight, nameRect.width()));
++
++        const QRect countRect(textLeft, nameRect.bottom(), nameRect.width(), 22);
++        QFont cf = option.font;
++        cf.setPointSizeF(7.0);
++        painter->setFont(cf);
++        painter->setPen(subFg);
++        const int count = index.data(PickerCountRole).toInt();
++        const QString countText =
++            count > 0 ? QStringLiteral("%1 titles").arg(count) : QStringLiteral("Not updated yet");
++        painter->drawText(countRect, Qt::AlignVCenter | Qt::AlignLeft, countText);
++
++        painter->restore();
++    }
++};
++
++void setPillActive(QPushButton *btn, bool active)
++{
++    btn->setProperty("navActive", active);
++    btn->style()->unpolish(btn);
++    btn->style()->polish(btn);
++}
++}  // namespace
++
+ HomeWidget::HomeWidget(QWidget *parent)
+     : QWidget(parent),
+       ui(new Ui::HomeWidget),
+       mangaLists(nullptr),
+       sources(nullptr),
+       currentSource(),
++      activeLangFilter(),
+       filteredMangaTitles(),
+       filteredMangaUrls(),
+       filteractive(false)
+@@ -22,7 +144,10 @@ HomeWidget::HomeWidget(QWidget *parent)
+     connect(ui->lineEditFilter, &CLineEdit::keyboardDismissed, this,
+             [this]() { emit virtualKeyboardRequested(false); }, Qt::QueuedConnection);
+ 
+-    ui->listViewSources->setModel(new QStandardItemModel(this));
++    ui->listViewSourcePicker->setModel(new QStandardItemModel(this));
++    ui->listViewSourcePicker->setItemDelegate(new SourcePickerDelegate(ui->listViewSourcePicker));
++    ui->listViewSourcePicker->viewport()->installEventFilter(this);
++
+     ui->listViewMangas->setModel(new QStringListModel(this));
+ 
+     QObject::connect(ui->lineEditFilter, &CLineEdit::returnPressed, this,
+@@ -34,11 +159,31 @@ HomeWidget::~HomeWidget()
+     delete ui;
+ }
+ 
++bool HomeWidget::eventFilter(QObject *obj, QEvent *event)
++{
++    if (obj == ui->listViewSourcePicker->viewport() &&
++        (event->type() == QEvent::MouseButtonPress || event->type() == QEvent::MouseButtonRelease))
++    {
++        auto *me = static_cast<QMouseEvent *>(event);
++        lastSourceClickX = static_cast<int>(me->position().x());
++    }
++    return QWidget::eventFilter(obj, event);
++}
++
+ void HomeWidget::adjustUI()
+ {
+-    activateScroller(ui->listViewSources);
++    activateScroller(ui->listViewSourcePicker);
+     activateScroller(ui->listViewMangas);
+ 
++    ui->pushButtonSourcePicker->setProperty("type", "pager");
++    ui->pushButtonAllSources->setProperty("type", "navtab");
++    ui->pushButtonUpdateCurrent->setProperty("type", "pager");
++    ui->pushButtonLangAll->setProperty("type", "navtab");
++    ui->pushButtonLangEn->setProperty("type", "navtab");
++    ui->pushButtonLangId->setProperty("type", "navtab");
++    ui->pushButtonSourcePrev->setProperty("type", "pager");
++    ui->pushButtonSourceNext->setProperty("type", "pager");
++
+     ui->pushButtonFilter->setProperty("type", "borderless");
+     ui->pushButtonFilterClear->setProperty("type", "borderless");
+     ui->pushButtonUpdateLists->setProperty("type", "primary");
+@@ -46,18 +191,23 @@ void HomeWidget::adjustUI()
+     ui->pushButtonNextPage->setProperty("type", "pager");
+     ui->lineEditFilter->setPlaceholderText(QStringLiteral("Search manga..."));
+ 
++    const int btnH = SIZES.buttonSize + 2;
++    ui->pushButtonSourcePicker->setFixedHeight(btnH);
++    ui->pushButtonAllSources->setFixedHeight(btnH);
++    ui->pushButtonUpdateCurrent->setFixedHeight(btnH);
++    ui->pushButtonUpdateCurrent->setFixedWidth(btnH + 12);
++    ui->pushButtonLangAll->setFixedHeight(btnH - 2);
++    ui->pushButtonLangEn->setFixedHeight(btnH - 2);
++    ui->pushButtonLangId->setFixedHeight(btnH - 2);
++    ui->pushButtonSourcePrev->setFixedHeight(SIZES.buttonSize);
++    ui->pushButtonSourceNext->setFixedHeight(SIZES.buttonSize);
++
+     ui->pushButtonFilter->setFixedHeight(SIZES.buttonSize);
+     ui->pushButtonFilterClear->setFixedHeight(SIZES.buttonSize);
+     ui->pushButtonUpdateLists->setFixedHeight(SIZES.buttonSize + 8);
+     ui->pushButtonPrevPage->setFixedHeight(SIZES.buttonSize);
+     ui->pushButtonNextPage->setFixedHeight(SIZES.buttonSize);
+ 
+-    ui->listViewSources->setFlow(QListView::LeftToRight);
+-    ui->listViewSources->setWrapping(false);
+-    ui->listViewSources->setFixedHeight(SIZES.listSourcesHeight - 4);
+-    ui->listViewSources->setIconSize(
+-        QSize(SIZES.mangasourceIconSize * 85 / 100, SIZES.mangasourceIconSize * 85 / 100));
+-
+     ui->listViewMangas->setFocusPolicy(Qt::FocusPolicy::NoFocus);
+     ui->listViewMangas->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+     ui->listViewMangas->setVerticalScrollMode(QAbstractItemView::ScrollPerPixel);
+@@ -65,12 +215,20 @@ void HomeWidget::adjustUI()
+     ui->labelEmptyTitle->setStyleSheet(QStringLiteral("font-size: 11pt; font-weight: bold;"));
+     ui->labelEmptySubtitle->setStyleSheet(QStringLiteral("font-size: 8.5pt;"));
+     ui->labelPageInfo->setStyleSheet(QStringLiteral("font-size: 8pt;"));
++    ui->labelSourcePageInfo->setStyleSheet(QStringLiteral("font-size: 8pt;"));
+     ui->frameEmptyState->hide();
+     ui->framePagination->hide();
++    ui->frameSourcePagination->hide();
+ 
+     QScrollBar *sb = ui->listViewMangas->verticalScrollBar();
+     connect(sb, &QScrollBar::valueChanged, this, [this](int) { updatePagination(); });
+     connect(sb, &QScrollBar::rangeChanged, this, [this](int, int) { updatePagination(); });
++
++    QScrollBar *ssb = ui->listViewSourcePicker->verticalScrollBar();
++    connect(ssb, &QScrollBar::valueChanged, this, [this](int) { updateSourcePagination(); });
++    connect(ssb, &QScrollBar::rangeChanged, this, [this](int, int) { updateSourcePagination(); });
++
++    setLanguageFilter(QString());
+ }
+ 
+ void HomeWidget::setSources(SourceRegistry *registry)
+@@ -80,85 +238,245 @@ void HomeWidget::setSources(SourceRegistry *registry)
+     connect(sources, &SourceRegistry::currentChanged, this, &HomeWidget::currentSourceChanged);
+     updateSourcesList();
+     currentSourceChanged(sources->current());
++    setPickerOpen(currentSource.isEmpty());
++}
++
++void HomeWidget::setPickerOpen(bool open)
++{
++    pickerOpen = open;
++    if (pickerOpen)
++        emit virtualKeyboardRequested(false);
++    ui->frameSourcePicker->setVisible(pickerOpen);
++    ui->widgetCatalog->setVisible(!pickerOpen);
++    updateBrowseHeader();
++    if (pickerOpen)
++    {
++        updateSourcesList();
++        updateSourcePagination();
++    }
++    else
++    {
++        updatePagination();
++    }
++}
++
++void HomeWidget::setLanguageFilter(const QString &lang)
++{
++    activeLangFilter = lang;
++    setPillActive(ui->pushButtonLangAll, activeLangFilter.isEmpty());
++    setPillActive(ui->pushButtonLangEn, activeLangFilter == QLatin1String("en"));
++    setPillActive(ui->pushButtonLangId, activeLangFilter == QLatin1String("id"));
++    if (sources)
++        updateSourcesList();
++}
++
++void HomeWidget::updateBrowseHeader()
++{
++    const bool isAll = currentSource == allSourcesKey();
++    if (isAll)
++        ui->pushButtonSourcePicker->setText(pickerOpen ? QStringLiteral("All Sources ▴")
++                                                       : QStringLiteral("All Sources ▾"));
++    else if (currentSource.isEmpty())
++        ui->pushButtonSourcePicker->setText(pickerOpen ? QStringLiteral("Choose Source ▴")
++                                                       : QStringLiteral("Choose Source ▾"));
++    else
++    {
++        const QString lang = sources ? sources->languageOf(currentSource).toUpper() : QStringLiteral("EN");
++        ui->pushButtonSourcePicker->setText(QStringLiteral("%1 [%2] %3")
++                                                .arg(currentSource, lang,
++                                                     pickerOpen ? QStringLiteral("▴") : QStringLiteral("▾")));
++    }
++
++    setPillActive(ui->pushButtonAllSources, isAll && !pickerOpen);
++    ui->pushButtonUpdateCurrent->setEnabled(!isAll && !currentSource.isEmpty());
+ }
+ 
+ void HomeWidget::updateSourcesList()
+ {
+-    auto model = dynamic_cast<QStandardItemModel *>(ui->listViewSources->model());
++    if (!sources)
++        return;
++
++    auto *model = dynamic_cast<QStandardItemModel *>(ui->listViewSourcePicker->model());
+     model->clear();
+ 
+-    auto allItem = new QStandardItem(QIcon(QStringLiteral(":/images/icons/ultimatemangareader.png"))
+-                                         .pixmap(SIZES.mangasourceIconSize),
+-                                     QStringLiteral("All"));
+-    allItem->setData(allSourcesKey());
+-    allItem->setSizeHint(QSize(SIZES.mangasourceItemWidth + 24, SIZES.mangasourceItemHeight + 4));
+-    model->appendRow(allItem);
++    const QStringList enabled = sources->enabledNames();
++    const QStringList langs = sources->languages();
++    ui->pushButtonLangAll->setText(QStringLiteral("All (%1)").arg(enabled.size()));
+ 
+-    for (const auto &name : sources->enabledNames())
++    int enCount = 0;
++    int idCount = 0;
++    for (const auto &name : enabled)
++    {
++        const QString l = sources->languageOf(name);
++        if (l == QLatin1String("en"))
++            enCount++;
++        else if (l == QLatin1String("id"))
++            idCount++;
++    }
++    ui->pushButtonLangEn->setText(QStringLiteral("EN (%1)").arg(enCount));
++    ui->pushButtonLangEn->setVisible(enCount > 0);
++    ui->pushButtonLangId->setText(QStringLiteral("ID (%1)").arg(idCount));
++    ui->pushButtonLangId->setVisible(idCount > 0);
++
++    auto addHeader = [model](const QString &title)
++    {
++        auto *hdr = new QStandardItem(title);
++        hdr->setData(true, PickerHeaderRole);
++        hdr->setFlags(Qt::NoItemFlags);
++        model->appendRow(hdr);
++    };
++
++    auto addSourceRow = [this, model](const QString &name)
+     {
+         auto source = sources->source(name);
+-        auto item = new QStandardItem(sourceLogo(name, source ? source->iconPath : QString(),
+-                                                 SIZES.mangasourceIconSize),
+-                                      name);
+-        item->setData(name);
+-        item->setSizeHint(QSize(SIZES.mangasourceItemWidth + 24, SIZES.mangasourceItemHeight + 4));
++        const QString lang = sources->languageOf(name);
++        const int count = mangaLists ? mangaLists->list(name).titles.size() : 0;
++
++        auto *item = new QStandardItem(sourceLogo(name, source ? source->iconPath : QString(),
++                                                  SIZES.mangasourceIconSize),
++                                       name);
++        item->setData(name, PickerNameRole);
++        item->setData(false, PickerHeaderRole);
++        item->setData(lang, PickerLangRole);
++        item->setData(count, PickerCountRole);
++        item->setData(sources->isPinned(name), PickerPinnedRole);
++        item->setData(name == currentSource, PickerSelectedRole);
+         model->appendRow(item);
++    };
++
++    QStringList pinned;
++    for (const auto &name : enabled)
++    {
++        if (!sources->isPinned(name))
++            continue;
++        if (!activeLangFilter.isEmpty() && sources->languageOf(name) != activeLangFilter)
++            continue;
++        pinned.append(name);
++    }
++    if (!pinned.isEmpty())
++    {
++        addHeader(QStringLiteral("Pinned"));
++        for (const auto &name : pinned)
++            addSourceRow(name);
++    }
++
++    for (const auto &lang : langs)
++    {
++        if (!activeLangFilter.isEmpty() && lang != activeLangFilter)
++            continue;
++
++        QStringList group;
++        for (const auto &name : enabled)
++        {
++            if (sources->languageOf(name) != lang || sources->isPinned(name))
++                continue;
++            group.append(name);
++        }
++        if (group.isEmpty())
++            continue;
++
++        addHeader(languageDisplayName(lang));
++        for (const auto &name : group)
++            addSourceRow(name);
+     }
+ 
+-    updateMangaSourceSelection();
+-    adjustSourcesHeight();
++    ui->listViewSourcePicker->verticalScrollBar()->setValue(0);
++    updateSourcePagination();
++    updateBrowseHeader();
+ }
+ 
+-void HomeWidget::updateMangaSourceSelection()
++void HomeWidget::on_pushButtonSourcePicker_clicked()
+ {
+-    auto model = dynamic_cast<QStandardItemModel *>(ui->listViewSources->model());
+-    for (int i = 0; i < model->rowCount(); i++)
+-    {
+-        QStandardItem *item = model->item(i);
+-        const bool selected = item->data().toString() == currentSource;
+-        auto f = item->font();
+-        f.setBold(selected);
+-        f.setUnderline(false);
+-        item->setFont(f);
+-        item->setBackground(selected ? Qt::black : Qt::white);
+-        item->setForeground(selected ? Qt::white : Qt::black);
+-    }
++    setPickerOpen(!pickerOpen);
++}
++
++void HomeWidget::on_pushButtonAllSources_clicked()
++{
++    setPickerOpen(false);
++    currentSourceChanged(allSourcesKey());
+ }
+ 
+-void HomeWidget::resizeEvent(QResizeEvent *event)
++void HomeWidget::on_pushButtonUpdateCurrent_clicked()
+ {
+-    QWidget::resizeEvent(event);
+-    adjustSourcesHeight();
++    if (!currentSource.isEmpty() && currentSource != allSourcesKey())
++        emit updateSingleSourceRequested(currentSource);
+ }
+ 
+-// Single-row horizontal source strip so the search bar and manga list stay near the top.
+-void HomeWidget::adjustSourcesHeight()
++void HomeWidget::on_pushButtonLangAll_clicked()
+ {
+-    ui->listViewSources->setFixedHeight(SIZES.listSourcesHeight - 4);
++    setLanguageFilter(QString());
+ }
+ 
+-void HomeWidget::on_listViewSources_clicked(const QModelIndex &index)
++void HomeWidget::on_pushButtonLangEn_clicked()
+ {
+-    const QString name = index.data(Qt::UserRole + 1).toString();
+-    if (name == allSourcesKey())
++    setLanguageFilter(QStringLiteral("en"));
++}
++
++void HomeWidget::on_pushButtonLangId_clicked()
++{
++    setLanguageFilter(QStringLiteral("id"));
++}
++
++void HomeWidget::on_listViewSourcePicker_clicked(const QModelIndex &index)
++{
++    if (index.data(PickerHeaderRole).toBool())
++        return;
++
++    const QString name = index.data(PickerNameRole).toString();
++    if (name.isEmpty())
++        return;
++
++    const int vpWidth = ui->listViewSourcePicker->viewport()->width();
++    if (lastSourceClickX >= 0 && vpWidth > kPinHitboxWidth && lastSourceClickX >= vpWidth - kPinHitboxWidth)
+     {
+-        // not a real source: the local catalogs are searched together
+-        currentSourceChanged(allSourcesKey());
++        sources->togglePinned(name);
+         return;
+     }
+ 
+-    // coming back from the merged list: the registry's current source may be this one already, and
+-    // then it wouldn't emit currentChanged
+-    if (currentSource == allSourcesKey())
++    if (currentSource == allSourcesKey() || currentSource == name)
+         currentSourceChanged(name);
+ 
++    setPickerOpen(false);
+     emit mangaSourceClicked(name);
+ }
+ 
++void HomeWidget::on_pushButtonSourcePrev_clicked()
++{
++    QScrollBar *sb = ui->listViewSourcePicker->verticalScrollBar();
++    sb->setValue(qMax(sb->minimum(), sb->value() - qMax(1, sb->pageStep())));
++}
++
++void HomeWidget::on_pushButtonSourceNext_clicked()
++{
++    QScrollBar *sb = ui->listViewSourcePicker->verticalScrollBar();
++    sb->setValue(qMin(sb->maximum(), sb->value() + qMax(1, sb->pageStep())));
++}
++
++void HomeWidget::updateSourcePagination()
++{
++    if (!pickerOpen)
++    {
++        ui->frameSourcePagination->hide();
++        return;
++    }
++
++    QScrollBar *sb = ui->listViewSourcePicker->verticalScrollBar();
++    const int pageStep = qMax(1, sb->pageStep());
++    const int totalPages = qMax(1, (sb->maximum() + pageStep - 1) / pageStep + 1);
++    const int currentPage = qBound(1, sb->value() / pageStep + 1, totalPages);
++
++    ui->frameSourcePagination->setVisible(totalPages > 1);
++    ui->pushButtonSourcePrev->setEnabled(sb->value() > sb->minimum());
++    ui->pushButtonSourceNext->setEnabled(sb->value() < sb->maximum());
++    ui->labelSourcePageInfo->setText(QStringLiteral("%1 / %2").arg(currentPage).arg(totalPages));
++}
++
+ void HomeWidget::currentSourceChanged(const QString &source)
+ {
+     currentSource = source;
+-    updateMangaSourceSelection();
++    updateBrowseHeader();
++    if (pickerOpen)
++        updateSourcesList();
+     showMangaList();
+ }
+ 
+@@ -169,7 +487,9 @@ MangaList &HomeWidget::currentList()
+ 
+ void HomeWidget::mangaListChanged(const QString &source)
+ {
+-    if (source == currentSource)
++    if (pickerOpen)
++        updateSourcesList();
++    if (source == currentSource || currentSource == allSourcesKey())
+         showMangaList();
+ }
+ 
+@@ -269,6 +589,8 @@ void HomeWidget::rebuildAllSources(const QString &filter)
+         ui->labelEmptyTitle->setText(filter.isEmpty() ? QStringLiteral("No catalogs downloaded yet")
+                                                        : QStringLiteral("Nothing matches your search"));
+         ui->labelEmptySubtitle->setText(QStringLiteral("Updates tab → Update Manga Lists"));
++        ui->pushButtonUpdateLists->setText(QStringLiteral("Update Manga Lists"));
++        ui->pushButtonUpdateLists->setVisible(filter.isEmpty());
+         return;
+     }
+ 
+@@ -294,7 +616,10 @@ void HomeWidget::refreshMangaListView()
+     if (currentSource.isEmpty())
+     {
+         model->setStringList({});
+-        ui->labelEmptyTitle->setText(QStringLiteral("Select a manga source above"));
++        ui->labelEmptyTitle->setText(QStringLiteral("Choose a manga source"));
++        ui->labelEmptySubtitle->setText(QStringLiteral("Tap the source selector above to pick one."));
++        ui->pushButtonUpdateLists->setText(QStringLiteral("Update Manga Lists"));
++        ui->pushButtonUpdateLists->hide();
+         ui->frameEmptyState->show();
+         ui->listViewMangas->hide();
+         ui->framePagination->hide();
+@@ -307,6 +632,10 @@ void HomeWidget::refreshMangaListView()
+         {
+             model->setStringList({});
+             ui->labelEmptyTitle->setText(QStringLiteral("No catalog for %1 yet").arg(currentSource));
++            ui->labelEmptySubtitle->setText(
++                QStringLiteral("Download only this source's catalog to browse and search its titles."));
++            ui->pushButtonUpdateLists->setText(QStringLiteral("Update %1").arg(currentSource));
++            ui->pushButtonUpdateLists->show();
+             ui->frameEmptyState->show();
+             ui->listViewMangas->hide();
+             ui->framePagination->hide();
+@@ -332,7 +661,10 @@ void HomeWidget::refreshMangaListView()
+ 
+ void HomeWidget::on_pushButtonUpdateLists_clicked()
+ {
+-    emit updateListsRequested();
++    if (!currentSource.isEmpty() && currentSource != allSourcesKey())
++        emit updateSingleSourceRequested(currentSource);
++    else
++        emit updateListsRequested();
+ }
+ 
+ void HomeWidget::on_pushButtonPrevPage_clicked()
+@@ -349,6 +681,12 @@ void HomeWidget::on_pushButtonNextPage_clicked()
+ 
+ void HomeWidget::updatePagination()
+ {
++    if (pickerOpen)
++    {
++        ui->framePagination->hide();
++        return;
++    }
++
+     const int count = ui->listViewMangas->model() ? ui->listViewMangas->model()->rowCount() : 0;
+     if (count <= 0 || ui->listViewMangas->isHidden())
+     {
+diff --git a/src/widgets/homewidget.h b/src/widgets/homewidget.h
+index 09fdb55..1b8d9f7 100644
+--- a/src/widgets/homewidget.h
++++ b/src/widgets/homewidget.h
+@@ -27,7 +27,7 @@ public:
+     // the lists of the sources, before a source is shown
+     void setMangaLists(MangaListStore *lists) { mangaLists = lists; }
+ 
+-    // The "All sources" entry of the strip: the filter runs over every downloaded catalog at once.
++    // The "All sources" mode: the filter runs over every downloaded catalog at once.
+     static QString allSourcesKey() { return QStringLiteral("*all*"); }
+     // The enabled ones are shown, with the list of the current one.
+     void setSources(SourceRegistry *sources);
+@@ -40,9 +40,22 @@ signals:
+     void virtualKeyboardRequested(bool show);
+     void mangaClicked(const QString &mangaurl, const QString &mangatitle);
+     void updateListsRequested();
++    void updateSingleSourceRequested(const QString &source);
++
++protected:
++    bool eventFilter(QObject *obj, QEvent *event) override;
+ 
+ private slots:
+-    void on_listViewSources_clicked(const QModelIndex &index);
++    void on_pushButtonSourcePicker_clicked();
++    void on_pushButtonAllSources_clicked();
++    void on_pushButtonUpdateCurrent_clicked();
++    void on_pushButtonLangAll_clicked();
++    void on_pushButtonLangEn_clicked();
++    void on_pushButtonLangId_clicked();
++    void on_listViewSourcePicker_clicked(const QModelIndex &index);
++    void on_pushButtonSourcePrev_clicked();
++    void on_pushButtonSourceNext_clicked();
++
+     void on_pushButtonFilter_clicked();
+     void on_pushButtonFilterClear_clicked();
+     void on_listViewMangas_clicked(const QModelIndex &index);
+@@ -50,9 +63,6 @@ private slots:
+     void on_pushButtonPrevPage_clicked();
+     void on_pushButtonNextPage_clicked();
+ 
+-protected:
+-    void resizeEvent(QResizeEvent *event) override;
+-
+ private:
+     Ui::HomeWidget *ui;
+ 
+@@ -60,6 +70,9 @@ private:
+     SourceRegistry *sources;
+     // empty when none is chosen
+     QString currentSource;
++    QString activeLangFilter;  // empty = all, "en", "id"
++    bool pickerOpen = false;
++    int lastSourceClickX = -1;
+ 
+     QStringList filteredMangaTitles;
+     QStringList filteredMangaUrls;
+@@ -72,10 +85,12 @@ private:
+     void refreshMangaListView();
+     void adjustUI();
+ 
++    void setPickerOpen(bool open);
++    void setLanguageFilter(const QString &lang);
++    void updateBrowseHeader();
+     void updateSourcesList();
+     void currentSourceChanged(const QString &source);
+-    void updateMangaSourceSelection();
+-    void adjustSourcesHeight();
++    void updateSourcePagination();
+     void updatePagination();
+     void rebuildAllSources(const QString &filter);
+ 
+diff --git a/src/widgets/homewidget.ui b/src/widgets/homewidget.ui
+index d574768..5aaa9b0 100644
+--- a/src/widgets/homewidget.ui
++++ b/src/widgets/homewidget.ui
+@@ -19,9 +19,6 @@
+   <property name="windowTitle">
+    <string>Form</string>
+   </property>
+-  <property name="styleSheet">
+-   <string notr="true"/>
+-  </property>
+   <layout class="QVBoxLayout" name="verticalLayout_2">
+    <property name="spacing">
+     <number>0</number>
+@@ -39,342 +36,552 @@
+     <number>0</number>
+    </property>
+    <item>
+-    <layout class="QGridLayout" name="gridLayout_2">
+-     <property name="spacing">
+-      <number>0</number>
+-     </property>
+-     <item row="0" column="0" rowspan="2">
+-      <widget class="QListView" name="listViewSources">
+-       <property name="sizePolicy">
+-        <sizepolicy hsizetype="Expanding" vsizetype="Fixed">
+-         <horstretch>0</horstretch>
+-         <verstretch>0</verstretch>
+-        </sizepolicy>
+-       </property>
+-       <property name="font">
+-        <font>
+-         <family>Sans Serif</family>
+-        </font>
+-       </property>
+-       <property name="frameShape">
+-        <enum>QFrame::NoFrame</enum>
+-       </property>
+-       <property name="frameShadow">
+-        <enum>QFrame::Plain</enum>
+-       </property>
+-       <property name="lineWidth">
+-        <number>0</number>
+-       </property>
+-       <property name="verticalScrollBarPolicy">
+-        <enum>Qt::ScrollBarAlwaysOff</enum>
+-       </property>
+-       <property name="horizontalScrollBarPolicy">
+-        <enum>Qt::ScrollBarAlwaysOff</enum>
+-       </property>
+-       <property name="autoScroll">
+-        <bool>false</bool>
+-       </property>
+-       <property name="editTriggers">
+-        <set>QAbstractItemView::NoEditTriggers</set>
+-       </property>
+-       <property name="showDropIndicator" stdset="0">
+-        <bool>false</bool>
+-       </property>
+-       <property name="defaultDropAction">
+-        <enum>Qt::IgnoreAction</enum>
+-       </property>
+-       <property name="selectionMode">
+-        <enum>QAbstractItemView::NoSelection</enum>
+-       </property>
+-       <property name="verticalScrollMode">
+-        <enum>QAbstractItemView::ScrollPerPixel</enum>
+-       </property>
+-       <property name="horizontalScrollMode">
+-        <enum>QAbstractItemView::ScrollPerPixel</enum>
+-       </property>
+-       <property name="isWrapping" stdset="0">
+-        <bool>false</bool>
+-       </property>
+-       <property name="viewMode">
+-        <enum>QListView::IconMode</enum>
+-       </property>
+-       <property name="uniformItemSizes">
+-        <bool>true</bool>
+-       </property>
+-       <property name="selectionRectVisible">
+-        <bool>false</bool>
+-       </property>
+-      </widget>
+-     </item>
+-    </layout>
+-   </item>
+-   <item>
+-    <layout class="QHBoxLayout" name="horizontalLayout_4">
+-     <property name="spacing">
+-      <number>0</number>
+-     </property>
+-     <property name="leftMargin">
+-      <number>14</number>
+-     </property>
+-     <property name="topMargin">
+-      <number>10</number>
+-     </property>
+-     <property name="rightMargin">
+-      <number>14</number>
+-     </property>
+-     <property name="bottomMargin">
+-      <number>8</number>
++    <widget class="QFrame" name="frameBrowseBar">
++     <property name="frameShape">
++      <enum>QFrame::NoFrame</enum>
+      </property>
+-     <item>
+-      <widget class="CLineEdit" name="lineEditFilter">
+-       <property name="sizePolicy">
+-        <sizepolicy hsizetype="Expanding" vsizetype="Expanding">
+-         <horstretch>0</horstretch>
+-         <verstretch>0</verstretch>
+-        </sizepolicy>
+-       </property>
+-       <property name="focusPolicy">
+-        <enum>Qt::ClickFocus</enum>
+-       </property>
+-      </widget>
+-     </item>
+-     <item>
+-      <widget class="QFrame" name="searchButtonFrame">
+-       <property name="minimumSize">
+-        <size>
+-         <width>30</width>
+-         <height>0</height>
+-        </size>
+-       </property>
+-       <property name="frameShape">
+-        <enum>QFrame::Box</enum>
+-       </property>
+-       <property name="frameShadow">
+-        <enum>QFrame::Plain</enum>
+-       </property>
+-       <layout class="QHBoxLayout" name="horizontalLayout">
+-        <property name="spacing">
+-         <number>6</number>
++     <layout class="QHBoxLayout" name="horizontalLayoutBrowseBar">
++      <property name="spacing">
++       <number>8</number>
++      </property>
++      <property name="leftMargin">
++       <number>12</number>
++      </property>
++      <property name="topMargin">
++       <number>6</number>
++      </property>
++      <property name="rightMargin">
++       <number>12</number>
++      </property>
++      <property name="bottomMargin">
++       <number>6</number>
++      </property>
++      <item>
++       <widget class="QPushButton" name="pushButtonSourcePicker">
++        <property name="sizePolicy">
++         <sizepolicy hsizetype="Expanding" vsizetype="Fixed">
++          <horstretch>1</horstretch>
++          <verstretch>0</verstretch>
++         </sizepolicy>
+         </property>
+-        <property name="leftMargin">
+-         <number>8</number>
++        <property name="focusPolicy">
++         <enum>Qt::NoFocus</enum>
+         </property>
+-        <property name="topMargin">
+-         <number>4</number>
++        <property name="text">
++         <string>Choose Source ▾</string>
+         </property>
+-        <property name="rightMargin">
+-         <number>10</number>
++       </widget>
++      </item>
++      <item>
++       <widget class="QPushButton" name="pushButtonAllSources">
++        <property name="focusPolicy">
++         <enum>Qt::NoFocus</enum>
+         </property>
+-        <property name="bottomMargin">
+-         <number>4</number>
++        <property name="text">
++         <string>All</string>
+         </property>
+-        <item>
+-         <widget class="QPushButton" name="pushButtonFilterClear">
+-          <property name="sizePolicy">
+-           <sizepolicy hsizetype="Preferred" vsizetype="Preferred">
+-            <horstretch>0</horstretch>
+-            <verstretch>0</verstretch>
+-           </sizepolicy>
+-          </property>
+-          <property name="focusPolicy">
+-           <enum>Qt::ClickFocus</enum>
+-          </property>
+-          <property name="text">
+-           <string> ✕ </string>
+-          </property>
+-         </widget>
+-        </item>
+-        <item>
+-         <widget class="QFrame" name="frame_2">
+-          <property name="sizePolicy">
+-           <sizepolicy hsizetype="Fixed" vsizetype="Preferred">
+-            <horstretch>0</horstretch>
+-            <verstretch>0</verstretch>
+-           </sizepolicy>
+-          </property>
+-          <property name="frameShape">
+-           <enum>QFrame::VLine</enum>
+-          </property>
+-          <property name="frameShadow">
+-           <enum>QFrame::Plain</enum>
+-          </property>
+-         </widget>
+-        </item>
+-        <item>
+-         <widget class="QPushButton" name="pushButtonFilter">
+-          <property name="focusPolicy">
+-           <enum>Qt::ClickFocus</enum>
+-          </property>
+-          <property name="text">
+-           <string> Search </string>
+-          </property>
+-         </widget>
+-        </item>
+-       </layout>
+-      </widget>
+-     </item>
+-    </layout>
++       </widget>
++      </item>
++      <item>
++       <widget class="QPushButton" name="pushButtonUpdateCurrent">
++        <property name="focusPolicy">
++         <enum>Qt::NoFocus</enum>
++        </property>
++        <property name="text">
++         <string>↻</string>
++        </property>
++       </widget>
++      </item>
++     </layout>
++    </widget>
+    </item>
+    <item>
+-    <widget class="QFrame" name="frameEmptyState">
++    <widget class="QFrame" name="frameSourcePicker">
+      <property name="sizePolicy">
+       <sizepolicy hsizetype="Expanding" vsizetype="Expanding">
+        <horstretch>0</horstretch>
+-       <verstretch>11</verstretch>
++       <verstretch>1</verstretch>
+       </sizepolicy>
+      </property>
+      <property name="frameShape">
+       <enum>QFrame::NoFrame</enum>
+      </property>
+-     <layout class="QVBoxLayout" name="verticalLayoutEmpty">
++     <layout class="QVBoxLayout" name="verticalLayoutPicker">
+       <property name="spacing">
+-       <number>14</number>
++       <number>0</number>
+       </property>
+       <property name="leftMargin">
+-       <number>40</number>
++       <number>0</number>
++      </property>
++      <property name="topMargin">
++       <number>0</number>
+       </property>
+       <property name="rightMargin">
+-       <number>40</number>
++       <number>0</number>
++      </property>
++      <property name="bottomMargin">
++       <number>0</number>
+       </property>
+       <item>
+-       <spacer name="spacerEmptyTop">
+-        <property name="orientation">
+-         <enum>Qt::Vertical</enum>
++       <widget class="QFrame" name="frameLangFilter">
++        <property name="frameShape">
++         <enum>QFrame::NoFrame</enum>
+         </property>
+-        <property name="sizeHint" stdset="0">
+-         <size>
+-          <width>20</width>
+-          <height>40</height>
+-         </size>
+-        </property>
+-       </spacer>
++        <layout class="QHBoxLayout" name="horizontalLayoutLang">
++         <property name="spacing">
++          <number>8</number>
++         </property>
++         <property name="leftMargin">
++          <number>12</number>
++         </property>
++         <property name="topMargin">
++          <number>6</number>
++         </property>
++         <property name="rightMargin">
++          <number>12</number>
++         </property>
++         <property name="bottomMargin">
++          <number>6</number>
++         </property>
++         <item>
++          <widget class="QPushButton" name="pushButtonLangAll">
++           <property name="sizePolicy">
++            <sizepolicy hsizetype="Expanding" vsizetype="Fixed">
++             <horstretch>0</horstretch>
++             <verstretch>0</verstretch>
++            </sizepolicy>
++           </property>
++           <property name="focusPolicy">
++            <enum>Qt::NoFocus</enum>
++           </property>
++           <property name="text">
++            <string>All</string>
++           </property>
++          </widget>
++         </item>
++         <item>
++          <widget class="QPushButton" name="pushButtonLangEn">
++           <property name="sizePolicy">
++            <sizepolicy hsizetype="Expanding" vsizetype="Fixed">
++             <horstretch>0</horstretch>
++             <verstretch>0</verstretch>
++            </sizepolicy>
++           </property>
++           <property name="focusPolicy">
++            <enum>Qt::NoFocus</enum>
++           </property>
++           <property name="text">
++            <string>EN</string>
++           </property>
++          </widget>
++         </item>
++         <item>
++          <widget class="QPushButton" name="pushButtonLangId">
++           <property name="sizePolicy">
++            <sizepolicy hsizetype="Expanding" vsizetype="Fixed">
++             <horstretch>0</horstretch>
++             <verstretch>0</verstretch>
++            </sizepolicy>
++           </property>
++           <property name="focusPolicy">
++            <enum>Qt::NoFocus</enum>
++           </property>
++           <property name="text">
++            <string>ID</string>
++           </property>
++          </widget>
++         </item>
++        </layout>
++       </widget>
+       </item>
+       <item>
+-       <widget class="QLabel" name="labelEmptyTitle">
+-        <property name="text">
+-         <string>No manga list downloaded yet</string>
++       <widget class="QListView" name="listViewSourcePicker">
++        <property name="sizePolicy">
++         <sizepolicy hsizetype="Expanding" vsizetype="Expanding">
++          <horstretch>0</horstretch>
++          <verstretch>1</verstretch>
++         </sizepolicy>
+         </property>
+-        <property name="alignment">
+-         <set>Qt::AlignCenter</set>
++        <property name="focusPolicy">
++         <enum>Qt::NoFocus</enum>
+         </property>
+-        <property name="wordWrap">
+-         <bool>true</bool>
++        <property name="frameShape">
++         <enum>QFrame::NoFrame</enum>
+         </property>
+-       </widget>
+-      </item>
+-      <item>
+-       <widget class="QLabel" name="labelEmptySubtitle">
+-        <property name="text">
+-         <string>Download the catalog once to browse and search titles from this source.</string>
++        <property name="horizontalScrollBarPolicy">
++         <enum>Qt::ScrollBarAlwaysOff</enum>
+         </property>
+-        <property name="alignment">
+-         <set>Qt::AlignCenter</set>
++        <property name="editTriggers">
++         <set>QAbstractItemView::NoEditTriggers</set>
+         </property>
+-        <property name="wordWrap">
+-         <bool>true</bool>
++        <property name="showDropIndicator" stdset="0">
++         <bool>false</bool>
+         </property>
+-       </widget>
+-      </item>
+-      <item alignment="Qt::AlignHCenter">
+-       <widget class="QPushButton" name="pushButtonUpdateLists">
+-        <property name="focusPolicy">
+-         <enum>Qt::NoFocus</enum>
++        <property name="selectionMode">
++         <enum>QAbstractItemView::NoSelection</enum>
+         </property>
+-        <property name="text">
+-         <string>Update Manga Lists</string>
++        <property name="verticalScrollMode">
++         <enum>QAbstractItemView::ScrollPerPixel</enum>
+         </property>
+        </widget>
+       </item>
+       <item>
+-       <spacer name="spacerEmptyBottom">
+-        <property name="orientation">
+-         <enum>Qt::Vertical</enum>
+-        </property>
+-        <property name="sizeHint" stdset="0">
+-         <size>
+-          <width>20</width>
+-          <height>40</height>
+-         </size>
++       <widget class="QFrame" name="frameSourcePagination">
++        <property name="frameShape">
++         <enum>QFrame::NoFrame</enum>
+         </property>
+-       </spacer>
++        <layout class="QHBoxLayout" name="horizontalLayoutSourcePagination">
++         <property name="spacing">
++          <number>12</number>
++         </property>
++         <property name="leftMargin">
++          <number>14</number>
++         </property>
++         <property name="topMargin">
++          <number>6</number>
++         </property>
++         <property name="rightMargin">
++          <number>14</number>
++         </property>
++         <property name="bottomMargin">
++          <number>6</number>
++         </property>
++         <item>
++          <widget class="QPushButton" name="pushButtonSourcePrev">
++           <property name="focusPolicy">
++            <enum>Qt::NoFocus</enum>
++           </property>
++           <property name="text">
++            <string>‹ Prev</string>
++           </property>
++          </widget>
++         </item>
++         <item>
++          <widget class="QLabel" name="labelSourcePageInfo">
++           <property name="sizePolicy">
++            <sizepolicy hsizetype="Expanding" vsizetype="Preferred">
++             <horstretch>1</horstretch>
++             <verstretch>0</verstretch>
++            </sizepolicy>
++           </property>
++           <property name="text">
++            <string/>
++           </property>
++           <property name="alignment">
++            <set>Qt::AlignCenter</set>
++           </property>
++          </widget>
++         </item>
++         <item>
++          <widget class="QPushButton" name="pushButtonSourceNext">
++           <property name="focusPolicy">
++            <enum>Qt::NoFocus</enum>
++           </property>
++           <property name="text">
++            <string>Next ›</string>
++           </property>
++          </widget>
++         </item>
++        </layout>
++       </widget>
+       </item>
+      </layout>
+     </widget>
+    </item>
+    <item>
+-    <widget class="QListView" name="listViewMangas">
++    <widget class="QWidget" name="widgetCatalog">
+      <property name="sizePolicy">
+       <sizepolicy hsizetype="Expanding" vsizetype="Expanding">
+        <horstretch>0</horstretch>
+-       <verstretch>11</verstretch>
++       <verstretch>1</verstretch>
+       </sizepolicy>
+      </property>
+-     <property name="focusPolicy">
+-      <enum>Qt::ClickFocus</enum>
+-     </property>
+-     <property name="selectionMode">
+-      <enum>QAbstractItemView::NoSelection</enum>
+-     </property>
+-     <property name="uniformItemSizes">
+-      <bool>true</bool>
+-     </property>
+-    </widget>
+-   </item>
+-   <item>
+-    <widget class="QFrame" name="framePagination">
+-     <property name="frameShape">
+-      <enum>QFrame::NoFrame</enum>
+-     </property>
+-     <layout class="QHBoxLayout" name="horizontalLayoutPagination">
++     <layout class="QVBoxLayout" name="verticalLayoutCatalog">
+       <property name="spacing">
+-       <number>12</number>
++       <number>0</number>
+       </property>
+       <property name="leftMargin">
+-       <number>14</number>
++       <number>0</number>
+       </property>
+       <property name="topMargin">
+-       <number>6</number>
++       <number>0</number>
+       </property>
+       <property name="rightMargin">
+-       <number>14</number>
++       <number>0</number>
+       </property>
+       <property name="bottomMargin">
+-       <number>6</number>
++       <number>0</number>
+       </property>
+       <item>
+-       <widget class="QPushButton" name="pushButtonPrevPage">
+-        <property name="focusPolicy">
+-         <enum>Qt::NoFocus</enum>
++       <layout class="QHBoxLayout" name="horizontalLayout_4">
++        <property name="spacing">
++         <number>0</number>
+         </property>
+-        <property name="text">
+-         <string>‹ Prev</string>
++        <property name="leftMargin">
++         <number>12</number>
+         </property>
+-       </widget>
++        <property name="topMargin">
++         <number>8</number>
++        </property>
++        <property name="rightMargin">
++         <number>12</number>
++        </property>
++        <property name="bottomMargin">
++         <number>6</number>
++        </property>
++        <item>
++         <widget class="CLineEdit" name="lineEditFilter">
++          <property name="sizePolicy">
++           <sizepolicy hsizetype="Expanding" vsizetype="Expanding">
++            <horstretch>0</horstretch>
++            <verstretch>0</verstretch>
++           </sizepolicy>
++          </property>
++          <property name="focusPolicy">
++           <enum>Qt::ClickFocus</enum>
++          </property>
++         </widget>
++        </item>
++        <item>
++         <widget class="QFrame" name="searchButtonFrame">
++          <property name="minimumSize">
++           <size>
++            <width>30</width>
++            <height>0</height>
++           </size>
++          </property>
++          <property name="frameShape">
++           <enum>QFrame::Box</enum>
++          </property>
++          <property name="frameShadow">
++           <enum>QFrame::Plain</enum>
++          </property>
++          <layout class="QHBoxLayout" name="horizontalLayout">
++           <property name="spacing">
++            <number>6</number>
++           </property>
++           <property name="leftMargin">
++            <number>8</number>
++           </property>
++           <property name="topMargin">
++            <number>4</number>
++           </property>
++           <property name="rightMargin">
++            <number>10</number>
++           </property>
++           <property name="bottomMargin">
++            <number>4</number>
++           </property>
++           <item>
++            <widget class="QPushButton" name="pushButtonFilterClear">
++             <property name="sizePolicy">
++              <sizepolicy hsizetype="Preferred" vsizetype="Preferred">
++               <horstretch>0</horstretch>
++               <verstretch>0</verstretch>
++              </sizepolicy>
++             </property>
++             <property name="focusPolicy">
++              <enum>Qt::ClickFocus</enum>
++             </property>
++             <property name="text">
++              <string> ✕ </string>
++             </property>
++            </widget>
++           </item>
++           <item>
++            <widget class="QFrame" name="frame_2">
++             <property name="sizePolicy">
++              <sizepolicy hsizetype="Fixed" vsizetype="Preferred">
++               <horstretch>0</horstretch>
++               <verstretch>0</verstretch>
++              </sizepolicy>
++             </property>
++             <property name="frameShape">
++              <enum>QFrame::VLine</enum>
++             </property>
++             <property name="frameShadow">
++              <enum>QFrame::Plain</enum>
++             </property>
++            </widget>
++           </item>
++           <item>
++            <widget class="QPushButton" name="pushButtonFilter">
++             <property name="focusPolicy">
++              <enum>Qt::ClickFocus</enum>
++             </property>
++             <property name="text">
++              <string> Search </string>
++             </property>
++            </widget>
++           </item>
++          </layout>
++         </widget>
++        </item>
++       </layout>
+       </item>
+       <item>
+-       <widget class="QLabel" name="labelPageInfo">
++       <widget class="QFrame" name="frameEmptyState">
+         <property name="sizePolicy">
+-         <sizepolicy hsizetype="Expanding" vsizetype="Preferred">
+-          <horstretch>1</horstretch>
+-          <verstretch>0</verstretch>
++         <sizepolicy hsizetype="Expanding" vsizetype="Expanding">
++          <horstretch>0</horstretch>
++          <verstretch>11</verstretch>
+          </sizepolicy>
+         </property>
+-        <property name="text">
+-         <string/>
+-        </property>
+-        <property name="alignment">
+-         <set>Qt::AlignCenter</set>
++        <property name="frameShape">
++         <enum>QFrame::NoFrame</enum>
+         </property>
++        <layout class="QVBoxLayout" name="verticalLayoutEmpty">
++         <property name="spacing">
++          <number>14</number>
++         </property>
++         <property name="leftMargin">
++          <number>40</number>
++         </property>
++         <property name="rightMargin">
++          <number>40</number>
++         </property>
++         <item>
++          <spacer name="spacerEmptyTop">
++           <property name="orientation">
++            <enum>Qt::Vertical</enum>
++           </property>
++           <property name="sizeHint" stdset="0">
++            <size>
++             <width>20</width>
++             <height>40</height>
++            </size>
++           </property>
++          </spacer>
++         </item>
++         <item>
++          <widget class="QLabel" name="labelEmptyTitle">
++           <property name="text">
++            <string>No manga list downloaded yet</string>
++           </property>
++           <property name="alignment">
++            <set>Qt::AlignCenter</set>
++           </property>
++           <property name="wordWrap">
++            <bool>true</bool>
++           </property>
++          </widget>
++         </item>
++         <item>
++          <widget class="QLabel" name="labelEmptySubtitle">
++           <property name="text">
++            <string>Download the catalog once to browse and search titles from this source.</string>
++           </property>
++           <property name="alignment">
++            <set>Qt::AlignCenter</set>
++           </property>
++           <property name="wordWrap">
++            <bool>true</bool>
++           </property>
++          </widget>
++         </item>
++         <item alignment="Qt::AlignHCenter">
++          <widget class="QPushButton" name="pushButtonUpdateLists">
++           <property name="focusPolicy">
++            <enum>Qt::NoFocus</enum>
++           </property>
++           <property name="text">
++            <string>Update Manga Lists</string>
++           </property>
++          </widget>
++         </item>
++         <item>
++          <spacer name="spacerEmptyBottom">
++           <property name="orientation">
++            <enum>Qt::Vertical</enum>
++           </property>
++           <property name="sizeHint" stdset="0">
++            <size>
++             <width>20</width>
++             <height>40</height>
++            </size>
++           </property>
++          </spacer>
++         </item>
++        </layout>
+        </widget>
+       </item>
+       <item>
+-       <widget class="QPushButton" name="pushButtonNextPage">
++       <widget class="QListView" name="listViewMangas">
++        <property name="sizePolicy">
++         <sizepolicy hsizetype="Expanding" vsizetype="Expanding">
++          <horstretch>0</horstretch>
++          <verstretch>11</verstretch>
++         </sizepolicy>
++        </property>
+         <property name="focusPolicy">
+-         <enum>Qt::NoFocus</enum>
++         <enum>Qt::ClickFocus</enum>
+         </property>
+-        <property name="text">
+-         <string>Next ›</string>
++        <property name="selectionMode">
++         <enum>QAbstractItemView::NoSelection</enum>
++        </property>
++        <property name="uniformItemSizes">
++         <bool>true</bool>
++        </property>
++       </widget>
++      </item>
++      <item>
++       <widget class="QFrame" name="framePagination">
++        <property name="frameShape">
++         <enum>QFrame::NoFrame</enum>
+         </property>
++        <layout class="QHBoxLayout" name="horizontalLayoutPagination">
++         <property name="spacing">
++          <number>12</number>
++         </property>
++         <property name="leftMargin">
++          <number>14</number>
++         </property>
++         <property name="topMargin">
++          <number>6</number>
++         </property>
++         <property name="rightMargin">
++          <number>14</number>
++         </property>
++         <property name="bottomMargin">
++          <number>6</number>
++         </property>
++         <item>
++          <widget class="QPushButton" name="pushButtonPrevPage">
++           <property name="focusPolicy">
++            <enum>Qt::NoFocus</enum>
++           </property>
++           <property name="text">
++            <string>‹ Prev</string>
++           </property>
++          </widget>
++         </item>
++         <item>
++          <widget class="QLabel" name="labelPageInfo">
++           <property name="sizePolicy">
++            <sizepolicy hsizetype="Expanding" vsizetype="Preferred">
++             <horstretch>1</horstretch>
++             <verstretch>0</verstretch>
++            </sizepolicy>
++           </property>
++           <property name="text">
++            <string/>
++           </property>
++           <property name="alignment">
++            <set>Qt::AlignCenter</set>
++           </property>
++          </widget>
++         </item>
++         <item>
++          <widget class="QPushButton" name="pushButtonNextPage">
++           <property name="focusPolicy">
++            <enum>Qt::NoFocus</enum>
++           </property>
++           <property name="text">
++            <string>Next ›</string>
++           </property>
++          </widget>
++         </item>
++        </layout>
+        </widget>
+       </item>
+      </layout>
+diff --git a/src/widgets/mainwidget.cpp b/src/widgets/mainwidget.cpp
+index b2a8eac..afcd328 100644
+--- a/src/widgets/mainwidget.cpp
++++ b/src/widgets/mainwidget.cpp
+@@ -34,7 +34,7 @@ MainWidget::MainWidget(QWidget *parent)
+     // Dialogs
+     menuDialog = new MenuDialog(this);
+     settingsDialog = new SettingsDialog(&core->settings, core->sources, this);
+-    updateMangaListsDialog = new UpdateMangaListsDialog(core->sources, this);
++    updateMangaListsDialog = new UpdateMangaListsDialog(core->sources, &core->mangaLists, this);
+     clearCacheDialog = new ClearCacheDialog(this);
+     wifiDialog = new WifiDialog(this, core->networkManager);
+     screensaverDialog = new ScreensaverDialog(this);
+@@ -189,6 +189,8 @@ MainWidget::MainWidget(QWidget *parent)
+                      &HomeWidget::mangaListChanged);
+     QObject::connect(ui->homeWidget, &HomeWidget::updateListsRequested, this,
+                      [this]() { updateMangaListsDialog->open(); });
++    QObject::connect(ui->homeWidget, &HomeWidget::updateSingleSourceRequested, this,
++                     [this](const QString &source) { updateMangaListsDialog->openForSource(source); });
+ 
+     // MangaInfoWidget
+     QObject::connect(ui->mangaInfoWidget, &MangaInfoWidget::toggleFavoriteClicked, this,
+diff --git a/src/widgets/sourcechecklist.cpp b/src/widgets/sourcechecklist.cpp
+index 9ae3faf..cd82714 100644
+--- a/src/widgets/sourcechecklist.cpp
++++ b/src/widgets/sourcechecklist.cpp
+@@ -1,8 +1,21 @@
+ #include "sourcechecklist.h"
+ 
+ #include <QCheckBox>
++#include <QLabel>
+ #include <QVBoxLayout>
+ 
++namespace
++{
++QString langHeaderTitle(const QString &lang)
++{
++    if (lang == QLatin1String("en"))
++        return QStringLiteral("English");
++    if (lang == QLatin1String("id"))
++        return QStringLiteral("Indonesia");
++    return lang.toUpper();
++}
++}  // namespace
++
+ SourceCheckList::SourceCheckList(SourceListModel *model, QWidget *parent) : QWidget(parent), model(model)
+ {
+     auto layout = new QVBoxLayout(this);
+@@ -13,30 +26,79 @@ SourceCheckList::SourceCheckList(SourceListModel *model, QWidget *parent) : QWid
+     rebuild();
+ }
+ 
++void SourceCheckList::setMangaLists(MangaListStore *lists)
++{
++    mangaLists = lists;
++    rebuild();
++}
++
+ void SourceCheckList::rebuild()
+ {
+-    // a reset can come from a click on one of them
+-    for (auto checkbox : findChildren<QCheckBox *>(Qt::FindDirectChildrenOnly))
++    while (QLayoutItem *item = layout()->takeAt(0))
+     {
+-        layout()->removeWidget(checkbox);
+-        checkbox->deleteLater();
++        if (QWidget *w = item->widget())
++            w->deleteLater();
++        delete item;
+     }
+ 
++    // Group sources by language (English first, Indonesia second, then any others).
++    QStringList langs;
+     for (int row = 0; row < model->rowCount(); row++)
+     {
+-        auto name = model->index(row).data(SourceListModel::NameRole).toString();
+-        auto checkbox = new QCheckBox(name, this);
+-        // no focus frame on the first one, it's for touch
+-        checkbox->setFocusPolicy(Qt::NoFocus);
+-        checkbox->setChecked(model->isChecked(name));
+-        connect(checkbox, &QCheckBox::clicked, this,
+-                [this, name](bool checked) { model->setChecked(name, checked); });
+-        layout()->addWidget(checkbox);
++        const QString lang = model->index(row).data(SourceListModel::LanguageRole).toString();
++        if (!langs.contains(lang))
++            langs.append(lang);
++    }
++    QStringList orderedLangs;
++    for (const QString &pref : {QStringLiteral("en"), QStringLiteral("id")})
++        if (langs.removeOne(pref))
++            orderedLangs.append(pref);
++    langs.sort();
++    orderedLangs.append(langs);
++
++    const bool showHeaders = orderedLangs.size() > 1;
++    for (const QString &lang : orderedLangs)
++    {
++        if (showHeaders)
++        {
++            auto *header = new QLabel(langHeaderTitle(lang), this);
++            header->setStyleSheet(
++                QStringLiteral("font-weight: bold; font-size: 7.5pt; padding-top: 6px; "
++                               "border-bottom: 1px solid #cccccc; color: #333333;"));
++            layout()->addWidget(header);
++        }
++
++        for (int row = 0; row < model->rowCount(); row++)
++        {
++            const QModelIndex idx = model->index(row);
++            if (idx.data(SourceListModel::LanguageRole).toString() != lang)
++                continue;
++
++            const QString name = idx.data(SourceListModel::NameRole).toString();
++            QString label = QStringLiteral("%1  [%2]").arg(name, lang.toUpper());
++            if (mangaLists)
++            {
++                const int count = mangaLists->list(name).titles.size();
++                label += count > 0 ? QStringLiteral(" · %1").arg(count) : QStringLiteral(" · empty");
++            }
++
++            auto *checkbox = new QCheckBox(label, this);
++            checkbox->setProperty("sourceName", name);
++            // no focus frame on the first one, it's for touch
++            checkbox->setFocusPolicy(Qt::NoFocus);
++            checkbox->setChecked(model->isChecked(name));
++            connect(checkbox, &QCheckBox::clicked, this,
++                    [this, name](bool checked) { model->setChecked(name, checked); });
++            layout()->addWidget(checkbox);
++        }
+     }
+ }
+ 
+ void SourceCheckList::updateChecks()
+ {
+     for (auto checkbox : findChildren<QCheckBox *>(Qt::FindDirectChildrenOnly))
+-        checkbox->setChecked(model->isChecked(checkbox->text()));
++    {
++        const QString name = checkbox->property("sourceName").toString();
++        checkbox->setChecked(model->isChecked(name));
++    }
+ }
+diff --git a/src/widgets/sourcechecklist.h b/src/widgets/sourcechecklist.h
+index a7a09c8..84758ce 100644
+--- a/src/widgets/sourcechecklist.h
++++ b/src/widgets/sourcechecklist.h
+@@ -2,6 +2,7 @@
+ 
+ #include <QWidget>
+ 
++#include "mangaliststore.h"
+ #include "sourcelistmodel.h"
+ 
+ // The sources of a SourceListModel as check boxes, for the dialogs. It follows the model.
+@@ -11,9 +12,11 @@ class SourceCheckList : public QWidget
+ 
+ public:
+     SourceCheckList(SourceListModel *model, QWidget *parent = nullptr);
++    void setMangaLists(MangaListStore *lists);
+ 
+ private:
+     SourceListModel *model;
++    MangaListStore *mangaLists = nullptr;
+ 
+     void rebuild();
+     void updateChecks();
+diff --git a/src/widgets/updatemangalistsdialog.cpp b/src/widgets/updatemangalistsdialog.cpp
+index e04b5a5..bd95694 100644
+--- a/src/widgets/updatemangalistsdialog.cpp
++++ b/src/widgets/updatemangalistsdialog.cpp
+@@ -1,14 +1,18 @@
+ #include "updatemangalistsdialog.h"
+ 
++#include <QHBoxLayout>
++#include <QPushButton>
+ #include <QScrollArea>
+ 
+ #include "sourcechecklist.h"
+ #include "ui_updatemangalistsdialog.h"
+ 
+-UpdateMangaListsDialog::UpdateMangaListsDialog(SourceRegistry *sources, QWidget *parent)
++UpdateMangaListsDialog::UpdateMangaListsDialog(SourceRegistry *sources, MangaListStore *mangaLists,
++                                               QWidget *parent)
+     : QDialog(parent),
+       ui(new Ui::UpdateMangaListsDialog),
+       sources(new SourceListModel(sources, SourceListModel::SelectSources, this)),
++      mangaLists(mangaLists),
+       progressToken(nullptr),
+       updateCompleted(false)
+ {
+@@ -26,7 +30,39 @@ UpdateMangaListsDialog::UpdateMangaListsDialog(SourceRegistry *sources, QWidget
+     ui->labelTitle->setStyleSheet(
+         QStringLiteral("font-size: 11pt; font-weight: bold; border-bottom: 2px solid black; padding: 8px;"));
+ 
+-    auto sourceList = new SourceCheckList(this->sources, ui->frameMangaSources);
++    // Quick-select pill bar above the checklist so updating 1 or a few sources doesn't require
++    // unchecking 16+ items by hand.
++    auto *quickRow = new QHBoxLayout();
++    quickRow->setSpacing(6);
++    quickRow->setContentsMargins(0, 0, 0, 6);
++    auto makeQuickBtn = [this](const QString &label)
++    {
++        auto *btn = new QPushButton(label, ui->frameMangaSources);
++        btn->setProperty("type", "pager");
++        btn->setFocusPolicy(Qt::NoFocus);
++        btn->setFixedHeight(SIZES.buttonSize);
++        return btn;
++    };
++    auto *btnNone = makeQuickBtn(QStringLiteral("None"));
++    auto *btnMissing = makeQuickBtn(QStringLiteral("Missing"));
++    auto *btnEn = makeQuickBtn(QStringLiteral("EN"));
++    auto *btnId = makeQuickBtn(QStringLiteral("ID"));
++    auto *btnAll = makeQuickBtn(QStringLiteral("All"));
++
++    connect(btnNone, &QPushButton::clicked, this, [this]() { this->sources->selectNone(); });
++    connect(btnMissing, &QPushButton::clicked, this, [this]() { selectMissing(); });
++    connect(btnEn, &QPushButton::clicked, this,
++            [this]() { this->sources->selectByLanguage(QStringLiteral("en")); });
++    connect(btnId, &QPushButton::clicked, this,
++            [this]() { this->sources->selectByLanguage(QStringLiteral("id")); });
++    connect(btnAll, &QPushButton::clicked, this, [this]() { this->sources->selectAll(); });
++
++    for (auto *b : {btnNone, btnMissing, btnEn, btnId, btnAll})
++        quickRow->addWidget(b);
++    qobject_cast<QVBoxLayout *>(ui->frameMangaSources->layout())->addLayout(quickRow);
++
++    sourceList = new SourceCheckList(this->sources, ui->frameMangaSources);
++    sourceList->setMangaLists(mangaLists);
+     sourceList->layout()->setSpacing(ui->frameMangaSources->layout()->spacing());
+ 
+     // With the sources added here the list is longer than the screen of the device: scroll it, so the
+@@ -51,7 +87,7 @@ void UpdateMangaListsDialog::open()
+     if (parentWidget())
+     {
+         QRect sg = parentWidget()->geometry();
+-        const int w = sg.width() * 86 / 100;
++        const int w = sg.width() * 88 / 100;
+         // never taller than the screen: the list scrolls instead
+         const int h = qMin(sizeHint().height(), sg.height() * 86 / 100);
+         resize(w, h);
+@@ -61,10 +97,38 @@ void UpdateMangaListsDialog::open()
+     QDialog::open();
+ }
+ 
++void UpdateMangaListsDialog::openForSource(const QString &sourceName)
++{
++    if (sourceName.isEmpty())
++        return;
++    open();
++    sources->selectOnly({sourceName});
++    on_pushButtonOk_clicked();
++}
++
++void UpdateMangaListsDialog::selectMissing()
++{
++    QStringList missing;
++    for (int row = 0; row < sources->rowCount(); row++)
++    {
++        const QString name = sources->index(row).data(SourceListModel::NameRole).toString();
++        if (!mangaLists || mangaLists->list(name).titles.isEmpty())
++            missing.append(name);
++    }
++    sources->selectOnly(missing);
++}
++
+ void UpdateMangaListsDialog::resetUI()
+ {
+-    // all of them, but the ones an unfinished update completed (below)
+-    sources->selectAll();
++    // Default to Missing sources if any lack a catalog yet; otherwise None so the user picks
++    // deliberately instead of starting a 17-source download by accident.
++    selectMissing();
++    if (sources->checkedNames().isEmpty())
++        sources->selectNone();
++
++    if (sourceList)
++        sourceList->setMangaLists(mangaLists);
++
+     ui->pushButtonOk->setText(QStringLiteral("Update"));
+     ui->pushButtonOk->show();
+     ui->pushButtonCancel->show();
+@@ -77,10 +141,15 @@ void UpdateMangaListsDialog::resetUI()
+ 
+     if (progressToken)
+     {
+-        if (!updateCompleted)
++        if (!updateCompleted && !progressToken->sourcesProgress.isEmpty())
++        {
++            QStringList unfinished;
+             for (auto [name, progress] : progressToken->sourcesProgress.asKeyValueRange())
+-                if (progress == 100)
+-                    sources->setChecked(name, false);
++                if (progress < 100)
++                    unfinished.append(name);
++            if (!unfinished.isEmpty())
++                sources->selectOnly(unfinished);
++        }
+ 
+         disconnect(progressToken.get(), &UpdateProgressToken::updateError, this,
+                    &UpdateMangaListsDialog::updateError);
+@@ -102,7 +171,7 @@ void UpdateMangaListsDialog::resetUI()
+ 
+ void UpdateMangaListsDialog::updateProgress()
+ {
+-    int numsources = progressToken->sourcesProgress.count();
++    int numsources = qMax(1, progressToken->sourcesProgress.count());
+     int sum = 0;
+     for (auto v : progressToken->sourcesProgress.values())
+         sum += v;
+diff --git a/src/widgets/updatemangalistsdialog.h b/src/widgets/updatemangalistsdialog.h
+index c457c18..3e48775 100644
+--- a/src/widgets/updatemangalistsdialog.h
++++ b/src/widgets/updatemangalistsdialog.h
+@@ -2,6 +2,7 @@
+ 
+ #include <QDialog>
+ 
++#include "mangaliststore.h"
+ #include "sizes.h"
+ #include "sourcelistmodel.h"
+ #include "updateprogresstoken.h"
+@@ -11,15 +12,19 @@ namespace Ui
+ class UpdateMangaListsDialog;
+ }
+ 
++class SourceCheckList;
++
+ class UpdateMangaListsDialog : public QDialog
+ {
+     Q_OBJECT
+ 
+ public:
+-    UpdateMangaListsDialog(SourceRegistry *sources, QWidget *parent);
++    UpdateMangaListsDialog(SourceRegistry *sources, MangaListStore *mangaLists, QWidget *parent);
+     ~UpdateMangaListsDialog();
+ 
+     void open() override;
++    // Opens and immediately starts updating only sourceName.
++    void openForSource(const QString &sourceName);
+ 
+ private slots:
+     void on_pushButtonOk_clicked();
+@@ -34,11 +39,14 @@ private:
+     Ui::UpdateMangaListsDialog *ui;
+     // the enabled ones, checked are the ones to update
+     SourceListModel *sources;
++    MangaListStore *mangaLists;
++    SourceCheckList *sourceList = nullptr;
+     QSharedPointer<UpdateProgressToken> progressToken;
+     // the sources an unfinished update completed are unchecked when the dialog is opened again
+     bool updateCompleted;
+ 
+     void resetUI();
++    void selectMissing();
+     void updateFinished(const QString &message);
+ 
+     void updateProgress();
+-- 
+2.34.1
+

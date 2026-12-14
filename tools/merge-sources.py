@@ -39,7 +39,10 @@ def entries(path):
     return head, result
 
 
-def copy_files(lines):
+def copy_files(lines, entry_id=""):
+    # a library (common) has no files: list - the app defaults it to <id>.lua, so do the same here
+    if not any("files:" in line for line in lines) and entry_id:
+        lines = lines + ["    files: [%s.lua]" % entry_id]
     for line in lines:
         if "files:" in line:
             for name in (n.strip() for n in line.split(":", 1)[1].strip().strip("[]").split(",")):
@@ -62,11 +65,11 @@ for name, version, lines in installed_entries:
 for name, version, lines in bundled_entries:
     current = installed_by_id.get(name)
     if current is None:
-        copy_files(lines)
+        copy_files(lines, name)
         merged.append((name, lines))
         changed.append(name + " new")
     elif version is not None and current[0] is not None and version > current[0]:
-        copy_files(lines)
+        copy_files(lines, name)
         merged.append((name, lines))
         changed.append("%s %.1f" % (name, version))
 
