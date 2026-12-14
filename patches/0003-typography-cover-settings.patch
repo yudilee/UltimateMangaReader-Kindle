@@ -1,0 +1,641 @@
+From 88db0609586d4a4a83a837bf2505caf4f0fb8f03 Mon Sep 17 00:00:00 2001
+From: yudilee <yudi@hartonomotor-group.com>
+Date: Mon, 14 Dec 2026 12:48:09 +0700
+Subject: [PATCH] Scale the UI down for 300 dpi, fix the info cover box and the
+ settings dialog
+
+Typography: base 10pt->8pt, list/chapter/search 12pt->9.5pt, nav and pager 11pt->8.5-9pt, headers
+16pt->12pt, source labels 8pt->7pt, tighter list row padding, pagination text shortened to
+'1 / 3766 (24069)', scrollbars 25px->12px.
+
+Manga info cover: the old code divided by the decoded image height/width without checking the
+decode, so a missing or unreadable cover was a divide by zero; it now falls back to QImage(), shows
+'No Cover' and scales into a fixed 2:3 framed box.
+
+Settings: the title is pinned above the scroll area and the Done button in a footer below it, and
+the dialog opens at 92% x 88% of the screen instead of being clamped to the parent height (which
+cut the button off).
+---
+ eink.qss                        |  54 ++++++------
+ src/widgets/favoriteswidget.cpp |  23 ++---
+ src/widgets/homewidget.cpp      |   7 +-
+ src/widgets/mainwidget.cpp      |   2 +-
+ src/widgets/mangainfowidget.cpp |  47 ++++++----
+ src/widgets/settingsdialog.cpp  |  18 ++--
+ src/widgets/settingsdialog.ui   | 148 ++++++++++++++++----------------
+ 7 files changed, 162 insertions(+), 137 deletions(-)
+
+diff --git a/eink.qss b/eink.qss
+index 8146b1d..9c1652d 100644
+--- a/eink.qss
++++ b/eink.qss
+@@ -5,7 +5,7 @@ QPushButton[type="borderless"]
+     border: 0;
+     padding: 2px;
+     outline: none;
+-    font-size: 12pt;
++    font-size: 9pt;
+ }
+ 
+ QPushButton[type="borderless"]:focus
+@@ -23,12 +23,12 @@ QPushButton[type="borderless"]:pressed
+ QLabel[type="mangainfolabel"]
+ {
+     font-weight: bold;
+-    font-size: 10pt;
++    font-size: 8pt;
+ }
+ 
+ QLabel[type="mangainfocontent"]
+ {
+-    font-size: 10pt;
++    font-size: 8pt;
+ }
+ 
+ QFrame#frameHeader
+@@ -40,34 +40,34 @@ QFrame#listViewSources
+ {
+     border: none;
+     border-bottom: 1px solid black;
+-    font-size: 8pt;
++    font-size: 7pt;
+     outline: none;
+-    padding: 4px 6px;
++    padding: 2px 6px;
+ }
+ 
+ QListView#listViewMangas
+ {
+     border: none;
+-    padding: 4px 10px;
+-    font-size: 12pt;
++    padding: 2px 8px;
++    font-size: 9.5pt;
+ }
+ 
+ QListView#listViewMangas::item
+ {
+-    padding: 12px 8px;
++    padding: 7px 6px;
+     border-bottom: 1px solid #cccccc;
+ }
+ 
+ QFrame#listViewChapters
+ {
+     border: none;
+-    padding: 4px 10px;
+-    font-size: 12pt;
++    padding: 2px 8px;
++    font-size: 9.5pt;
+ }
+ 
+ QListView#listViewChapters::item
+ {
+-    padding: 12px 8px;
++    padding: 7px 6px;
+     border-bottom: 1px solid #cccccc;
+ }
+ 
+@@ -117,8 +117,8 @@ QPushButton[type="navtab"]
+     color: black;
+     border: 1px solid transparent;
+     border-radius: 10px;
+-    padding: 4px 8px;
+-    font-size: 11pt;
++    padding: 4px 6px;
++    font-size: 9pt;
+     outline: none;
+ }
+ 
+@@ -142,8 +142,8 @@ QPushButton[type="primary"]
+     color: white;
+     border: 2px solid black;
+     border-radius: 10px;
+-    padding: 8px 24px;
+-    font-size: 12pt;
++    padding: 6px 18px;
++    font-size: 9.5pt;
+     font-weight: bold;
+     outline: none;
+ }
+@@ -160,8 +160,8 @@ QPushButton[type="pager"]
+     color: black;
+     border: 2px solid black;
+     border-radius: 8px;
+-    padding: 4px 18px;
+-    font-size: 11pt;
++    padding: 4px 14px;
++    font-size: 8.5pt;
+     font-weight: bold;
+     outline: none;
+ }
+@@ -204,7 +204,7 @@ QLineEdit#lineEditFilter
+     border-top-right-radius: 0;
+     border-bottom-right-radius: 0;
+     padding: 4px 10px;
+-    font-size: 12pt;
++    font-size: 9.5pt;
+ }
+ 
+ QFrame#searchButtonFrame
+@@ -216,7 +216,7 @@ QFrame#searchButtonFrame
+ 
+ QPushButton#pushButtonFilterClear
+ {
+-    font-size: 16pt;
++    font-size: 11pt;
+ }
+ 
+ 
+@@ -225,7 +225,7 @@ QWidget
+     background-color: white;
+     selection-color: white;
+     selection-background-color: black;
+-    font-size: 10pt;
++    font-size: 8pt;
+ }
+ 
+ QMenu
+@@ -440,20 +440,20 @@ QSlider::handle:horizontal::focus {
+ }
+ 
+ QScrollBar {
+-background: white;
+-border: 1px solid lightGrey;
++    background: white;
++    border: 1px solid #cccccc;
+ }
+ 
+ QScrollBar:vertical {
+-    width: 25px
++    width: 12px;
+ }
+ QScrollBar:horizontal {
+-    height: 25px
++    height: 12px;
+ }
+ QScrollBar::handle {
+     background: black;
+-    min-width: 25px;
+-    min-height: 25px;
++    min-width: 12px;
++    min-height: 24px;
+     border: none;
+ }
+ QScrollBar::add-line {
+@@ -464,7 +464,7 @@ QScrollBar::sub-line {
+ }
+ 
+ QDialog {
+-    border: 1px solid black;
++    border: 2px solid black;
+     background: white;
+ }
+ 
+diff --git a/src/widgets/favoriteswidget.cpp b/src/widgets/favoriteswidget.cpp
+index 1a6b1e8..548f906 100644
+--- a/src/widgets/favoriteswidget.cpp
++++ b/src/widgets/favoriteswidget.cpp
+@@ -38,7 +38,7 @@ public:
+         painter->setRenderHint(QPainter::Antialiasing, true);
+ 
+         const QRect cell = option.rect.adjusted(6, 6, -6, -6);
+-        const int captionHeight = 64;
++        const int captionHeight = 86;
+         const int coverW = cell.width();
+         const int coverH = qMax(40, cell.height() - captionHeight);
+         const QRect coverRect(cell.left(), cell.top(), coverW, coverH);
+@@ -58,7 +58,7 @@ public:
+         else
+         {
+             QFont pf = option.font;
+-            pf.setPointSize(9);
++            pf.setPointSizeF(7.5);
+             painter->setFont(pf);
+             painter->setPen(QColor(110, 110, 110));
+             painter->drawText(coverRect.adjusted(8, 8, -8, -8), Qt::AlignCenter | Qt::TextWordWrap,
+@@ -77,7 +77,7 @@ public:
+         {
+             const QString badgeText = unread > 0 ? QString::number(unread) : QStringLiteral("NEW");
+             QFont bf = option.font;
+-            bf.setPointSize(9);
++            bf.setPointSizeF(7.5);
+             bf.setBold(true);
+             painter->setFont(bf);
+             const QFontMetrics fm(bf);
+@@ -93,9 +93,9 @@ public:
+         }
+ 
+         // Title (2 lines max, bold)
+-        const QRect titleRect(cell.left(), coverRect.bottom() + 6, cell.width(), 38);
++        const QRect titleRect(cell.left(), coverRect.bottom() + 6, cell.width(), 54);
+         QFont tf = option.font;
+-        tf.setPointSize(9);
++        tf.setPointSizeF(7.5);
+         tf.setBold(true);
+         painter->setFont(tf);
+         painter->setPen(Qt::black);
+@@ -103,9 +103,9 @@ public:
+         painter->drawText(titleRect, Qt::AlignLeft | Qt::AlignTop | Qt::TextWordWrap, title);
+ 
+         // Progress + source subtitle
+-        const QRect subRect(cell.left(), titleRect.bottom() + 2, cell.width(), 18);
++        const QRect subRect(cell.left(), titleRect.bottom() + 2, cell.width(), 22);
+         QFont sf = option.font;
+-        sf.setPointSize(8);
++        sf.setPointSizeF(6.5);
+         painter->setFont(sf);
+         painter->setPen(QColor(70, 70, 70));
+         const QFontMetrics sfm(sf);
+@@ -193,8 +193,9 @@ void FavoritesWidget::adjustUI()
+     ui->pushButtonLibraryPrev->setFixedHeight(SIZES.buttonSize + 6);
+     ui->pushButtonLibraryNext->setFixedHeight(SIZES.buttonSize + 6);
+ 
+-    ui->labelEmptyTitle->setStyleSheet(QStringLiteral("font-size: 14pt; font-weight: bold;"));
+-    ui->labelEmptySubtitle->setStyleSheet(QStringLiteral("font-size: 10pt;"));
++    ui->labelEmptyTitle->setStyleSheet(QStringLiteral("font-size: 11pt; font-weight: bold;"));
++    ui->labelEmptySubtitle->setStyleSheet(QStringLiteral("font-size: 8.5pt;"));
++    ui->labelLibraryPageInfo->setStyleSheet(QStringLiteral("font-size: 8pt;"));
+     ui->frameEmptyLibrary->hide();
+     ui->frameLibraryPagination->hide();
+ 
+@@ -219,7 +220,7 @@ void FavoritesWidget::updateGridGeometry()
+     const int spacing = ui->listViewLibrary->spacing();
+     const int cellW = qMax(110, (availW - spacing * (cols + 1) - 4) / cols);
+     const int coverH = static_cast<int>((cellW - 12) * 1.45);
+-    const int cellH = coverH + 76;
++    const int cellH = coverH + 98;
+ 
+     if (auto *del = dynamic_cast<LibraryCardDelegate *>(ui->listViewLibrary->itemDelegate()))
+         del->cardSize = QSize(cellW, cellH);
+@@ -360,7 +361,7 @@ void FavoritesWidget::updateEmptyAndPagination()
+     ui->pushButtonLibraryPrev->setEnabled(sb->value() > sb->minimum());
+     ui->pushButtonLibraryNext->setEnabled(sb->value() < sb->maximum());
+     ui->labelLibraryPageInfo->setText(
+-        QStringLiteral("Page %1 / %2  (%3 manga)").arg(currentPage).arg(totalPages).arg(count));
++        QStringLiteral("%1 / %2  (%3)").arg(currentPage).arg(totalPages).arg(count));
+ }
+ 
+ void FavoritesWidget::on_listViewLibrary_clicked(const QModelIndex &index)
+diff --git a/src/widgets/homewidget.cpp b/src/widgets/homewidget.cpp
+index 784906e..0089f85 100644
+--- a/src/widgets/homewidget.cpp
++++ b/src/widgets/homewidget.cpp
+@@ -61,8 +61,9 @@ void HomeWidget::adjustUI()
+     ui->listViewMangas->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+     ui->listViewMangas->setVerticalScrollMode(QAbstractItemView::ScrollPerPixel);
+ 
+-    ui->labelEmptyTitle->setStyleSheet(QStringLiteral("font-size: 14pt; font-weight: bold;"));
+-    ui->labelEmptySubtitle->setStyleSheet(QStringLiteral("font-size: 10pt;"));
++    ui->labelEmptyTitle->setStyleSheet(QStringLiteral("font-size: 11pt; font-weight: bold;"));
++    ui->labelEmptySubtitle->setStyleSheet(QStringLiteral("font-size: 8.5pt;"));
++    ui->labelPageInfo->setStyleSheet(QStringLiteral("font-size: 8pt;"));
+     ui->frameEmptyState->hide();
+     ui->framePagination->hide();
+ 
+@@ -280,7 +281,7 @@ void HomeWidget::updatePagination()
+     ui->framePagination->setVisible(totalPages > 1);
+     ui->pushButtonPrevPage->setEnabled(sb->value() > sb->minimum());
+     ui->pushButtonNextPage->setEnabled(sb->value() < sb->maximum());
+-    ui->labelPageInfo->setText(QStringLiteral("Page %1 / %2  (%3 titles)").arg(currentPage).arg(totalPages).arg(count));
++    ui->labelPageInfo->setText(QStringLiteral("%1 / %2  (%3)").arg(currentPage).arg(totalPages).arg(count));
+ }
+ 
+ void HomeWidget::on_listViewMangas_clicked(const QModelIndex &index)
+diff --git a/src/widgets/mainwidget.cpp b/src/widgets/mainwidget.cpp
+index 700f918..00531d0 100644
+--- a/src/widgets/mainwidget.cpp
++++ b/src/widgets/mainwidget.cpp
+@@ -295,7 +295,7 @@ void MainWidget::adjustUI()
+     ui->toolButtonMenu->setIconSize(QSize(SIZES.menuIconSize, SIZES.menuIconSize));
+     ui->toolButtonWifiIcon->setIconSize(QSize(SIZES.wifiIconSize, SIZES.wifiIconSize));
+ 
+-    ui->labelTitle->setStyleSheet("font-size: 16pt; font-weight: bold;");
++    ui->labelTitle->setStyleSheet("font-size: 12pt; font-weight: bold;");
+ 
+     updateNavBarState(HomeTab);
+ 
+diff --git a/src/widgets/mangainfowidget.cpp b/src/widgets/mangainfowidget.cpp
+index 936937b..7c74043 100644
+--- a/src/widgets/mangainfowidget.cpp
++++ b/src/widgets/mangainfowidget.cpp
+@@ -42,13 +42,17 @@ void MangaInfoWidget::adjustUI()
+     ui->toolButtonDownload->setIconSize(
+         QSize(SIZES.buttonSizeToggleFavorite * 0.8, SIZES.buttonSizeToggleFavorite * 0.8));
+ 
+-    ui->labelMangaInfoCover->setScaledContents(true);
+-    ui->labelMangaInfoCover->setStyleSheet(QStringLiteral("border: 1px solid black;"));
++    ui->labelMangaInfoCover->setScaledContents(false);
++    ui->labelMangaInfoCover->setAlignment(Qt::AlignCenter);
++    ui->labelMangaInfoCover->setFixedSize(qMax(210, SIZES.coverWidth), qMax(300, SIZES.coverHeight));
++    ui->labelMangaInfoCover->setStyleSheet(
++        QStringLiteral("border: 2px solid black; background: white; color: #666666; font-size: 8pt;"));
+ 
+-    ui->labelMangaInfoTitle->setStyleSheet(QStringLiteral("font-size: 16pt; font-weight: bold;"));
++    ui->labelMangaInfoTitle->setStyleSheet(QStringLiteral("font-size: 12pt; font-weight: bold;"));
+     ui->labelChaptersHeader->setStyleSheet(
+-        QStringLiteral("font-size: 11pt; font-weight: bold; padding: 8px 12px 4px 12px;"));
+-    ui->pushButtonToggleSummary->setStyleSheet(QStringLiteral("font-size: 9pt; font-weight: bold;"));
++        QStringLiteral("font-size: 9pt; font-weight: bold; padding: 6px 12px 2px 12px;"));
++    ui->pushButtonToggleSummary->setStyleSheet(QStringLiteral("font-size: 7.5pt; font-weight: bold;"));
++    ui->labelChapterPageInfo->setStyleSheet(QStringLiteral("font-size: 8pt;"));
+ 
+     // set labels bold
+     ui->labelMangaInfoLabelAuthor->setProperty("type", "mangainfolabel");
+@@ -110,22 +114,31 @@ void MangaInfoWidget::updateManga(bool)
+ 
+ void MangaInfoWidget::updateCover()
+ {
+-    if (!QFile::exists(currentmanga->coverPath))
++    const QSize boxSize(qMax(210, SIZES.coverWidth), qMax(300, SIZES.coverHeight));
++    ui->labelMangaInfoCover->setFixedSize(boxSize);
++
++    if (!currentmanga || currentmanga->coverPath.isEmpty() || !QFile::exists(currentmanga->coverPath))
+     {
+-        ui->labelMangaInfoCover->clear();
++        ui->labelMangaInfoCover->setPixmap(QPixmap());
++        ui->labelMangaInfoCover->setText(QStringLiteral("No Cover"));
++        return;
+     }
+-    else
+-    {
+-        QPixmap img = QPixmap::fromImage(loadQImageFast(currentmanga->coverPath));
+-        double r = (double)img.height() / img.width();
+ 
+-        if (r >= ((double)SIZES.coverHeight / SIZES.coverWidth))
+-            ui->labelMangaInfoCover->setFixedSize(SIZES.coverHeight / r, SIZES.coverHeight);
+-        else
+-            ui->labelMangaInfoCover->setFixedSize(SIZES.coverWidth, SIZES.coverWidth * r);
++    QImage decoded = loadQImageFast(currentmanga->coverPath);
++    if (decoded.isNull())
++        decoded = QImage(currentmanga->coverPath);
+ 
+-        ui->labelMangaInfoCover->setPixmap(img);
++    if (decoded.isNull() || decoded.width() <= 0 || decoded.height() <= 0)
++    {
++        ui->labelMangaInfoCover->setPixmap(QPixmap());
++        ui->labelMangaInfoCover->setText(QStringLiteral("No Cover"));
++        return;
+     }
++
++    const QSize inner = boxSize - QSize(4, 4);
++    const QPixmap scaled = QPixmap::fromImage(decoded).scaled(inner, Qt::KeepAspectRatio, Qt::SmoothTransformation);
++    ui->labelMangaInfoCover->setText(QString());
++    ui->labelMangaInfoCover->setPixmap(scaled);
+ }
+ 
+ void MangaInfoWidget::updateInfos()
+@@ -217,7 +230,7 @@ void MangaInfoWidget::updateChapterPagination()
+     ui->frameChapterPagination->setVisible(totalPages > 1);
+     ui->pushButtonChapterPrev->setEnabled(sb->value() > sb->minimum());
+     ui->pushButtonChapterNext->setEnabled(sb->value() < sb->maximum());
+-    ui->labelChapterPageInfo->setText(QStringLiteral("Page %1 / %2").arg(currentPage).arg(totalPages));
++    ui->labelChapterPageInfo->setText(QStringLiteral("%1 / %2").arg(currentPage).arg(totalPages));
+ }
+ 
+ void MangaInfoWidget::setFavoriteButtonState(bool state)
+diff --git a/src/widgets/settingsdialog.cpp b/src/widgets/settingsdialog.cpp
+index 0723642..af9a8f0 100644
+--- a/src/widgets/settingsdialog.cpp
++++ b/src/widgets/settingsdialog.cpp
+@@ -33,9 +33,13 @@ SettingsDialog::~SettingsDialog()
+ 
+ void SettingsDialog::adjustUI()
+ {
+-    ui->labelTitle->setStyleSheet("font-size: 15pt");
+-    ui->pushButtonOk->setFixedHeight(SIZES.buttonSize);
+-    ui->pushButtonSourcesRepository->setFixedHeight(SIZES.buttonSize);
++    ui->labelTitle->setStyleSheet(
++        QStringLiteral("font-size: 12pt; font-weight: bold; border-bottom: 2px solid black;"));
++    ui->frameSettingsFooter->setStyleSheet(QStringLiteral("border-top: 1px solid black;"));
++    ui->pushButtonOk->setProperty("type", "primary");
++    ui->pushButtonSourcesRepository->setProperty("type", "pager");
++    ui->pushButtonOk->setFixedHeight(SIZES.buttonSize + 10);
++    ui->pushButtonSourcesRepository->setFixedHeight(SIZES.buttonSize + 6);
+     activateScroller(ui->scrollArea);
+ }
+ 
+@@ -45,9 +49,11 @@ void SettingsDialog::open()
+     // it keeps where it was scrolled to the last time
+     ui->scrollArea->verticalScrollBar()->setValue(0);
+     QRect screenGeometry = this->parentWidget()->geometry();
+-    int x = (screenGeometry.width() - this->width()) / 2 + this->parentWidget()->x();
+-    int y = (screenGeometry.height() - this->height()) / 2 + this->parentWidget()->y();
+-    this->setMaximumHeight(this->parentWidget()->height());
++    const int dlgW = screenGeometry.width() * 92 / 100;
++    const int dlgH = screenGeometry.height() * 88 / 100;
++    this->resize(dlgW, dlgH);
++    int x = (screenGeometry.width() - dlgW) / 2 + this->parentWidget()->x();
++    int y = (screenGeometry.height() - dlgH) / 2 + this->parentWidget()->y();
+     this->move(x, y);
+     QDialog::open();
+ }
+diff --git a/src/widgets/settingsdialog.ui b/src/widgets/settingsdialog.ui
+index e9d9611..145307f 100644
+--- a/src/widgets/settingsdialog.ui
++++ b/src/widgets/settingsdialog.ui
+@@ -36,21 +36,40 @@
+     <number>0</number>
+    </property>
+    <item>
+-    <widget class="QScrollArea" name="scrollArea">
++    <widget class="QLabel" name="labelTitle">
+      <property name="sizePolicy">
+-      <sizepolicy hsizetype="Preferred" vsizetype="Preferred">
++      <sizepolicy hsizetype="Expanding" vsizetype="Fixed">
+        <horstretch>0</horstretch>
+        <verstretch>0</verstretch>
+       </sizepolicy>
+      </property>
++     <property name="text">
++      <string>Settings</string>
++     </property>
++     <property name="alignment">
++      <set>Qt::AlignCenter</set>
++     </property>
++     <property name="margin">
++      <number>12</number>
++     </property>
++    </widget>
++   </item>
++   <item>
++    <widget class="QScrollArea" name="scrollArea">
++     <property name="sizePolicy">
++      <sizepolicy hsizetype="Expanding" vsizetype="Expanding">
++       <horstretch>0</horstretch>
++       <verstretch>1</verstretch>
++      </sizepolicy>
++     </property>
+      <property name="frameShape">
+-      <enum>QFrame::Box</enum>
++      <enum>QFrame::NoFrame</enum>
+      </property>
+      <property name="frameShadow">
+       <enum>QFrame::Plain</enum>
+      </property>
+      <property name="lineWidth">
+-      <number>1</number>
++      <number>0</number>
+      </property>
+      <property name="verticalScrollBarPolicy">
+       <enum>Qt::ScrollBarAsNeeded</enum>
+@@ -59,7 +78,7 @@
+       <enum>Qt::ScrollBarAlwaysOff</enum>
+      </property>
+      <property name="sizeAdjustPolicy">
+-      <enum>QAbstractScrollArea::AdjustToContentsOnFirstShow</enum>
++      <enum>QAbstractScrollArea::AdjustIgnored</enum>
+      </property>
+      <property name="widgetResizable">
+       <bool>true</bool>
+@@ -70,41 +89,25 @@
+         <x>0</x>
+         <y>0</y>
+         <width>418</width>
+-        <height>626</height>
++        <height>520</height>
+        </rect>
+       </property>
+       <layout class="QVBoxLayout" name="verticalLayout_3">
++       <property name="spacing">
++        <number>12</number>
++       </property>
+        <property name="leftMargin">
+-        <number>9</number>
++        <number>16</number>
+        </property>
+        <property name="topMargin">
+-        <number>0</number>
++        <number>12</number>
+        </property>
+        <property name="rightMargin">
+-        <number>9</number>
++        <number>22</number>
+        </property>
+        <property name="bottomMargin">
+-        <number>9</number>
++        <number>14</number>
+        </property>
+-       <item>
+-        <widget class="QLabel" name="labelTitle">
+-         <property name="sizePolicy">
+-          <sizepolicy hsizetype="Preferred" vsizetype="Preferred">
+-           <horstretch>0</horstretch>
+-           <verstretch>0</verstretch>
+-          </sizepolicy>
+-         </property>
+-         <property name="text">
+-          <string>Settings</string>
+-         </property>
+-         <property name="alignment">
+-          <set>Qt::AlignCenter</set>
+-         </property>
+-         <property name="margin">
+-          <number>10</number>
+-         </property>
+-        </widget>
+-       </item>
+        <item>
+         <widget class="QLabel" name="label">
+          <property name="text">
+@@ -453,53 +456,54 @@ very long pages (requires clear cache)</string>
+          </property>
+         </widget>
+        </item>
+-       <item>
+-        <spacer name="verticalSpacer">
+-         <property name="orientation">
+-          <enum>Qt::Vertical</enum>
+-         </property>
+-         <property name="sizeType">
+-          <enum>QSizePolicy::Fixed</enum>
+-         </property>
+-         <property name="sizeHint" stdset="0">
+-          <size>
+-           <width>20</width>
+-           <height>10</height>
+-          </size>
+-         </property>
+-        </spacer>
+-       </item>
+-       <item>
+-        <layout class="QHBoxLayout" name="horizontalLayout">
+-         <item>
+-          <spacer name="horizontalSpacer">
+-           <property name="orientation">
+-            <enum>Qt::Horizontal</enum>
+-           </property>
+-           <property name="sizeHint" stdset="0">
+-            <size>
+-             <width>40</width>
+-             <height>20</height>
+-            </size>
+-           </property>
+-          </spacer>
+-         </item>
+-         <item>
+-          <widget class="QPushButton" name="pushButtonOk">
+-           <property name="focusPolicy">
+-            <enum>Qt::NoFocus</enum>
+-           </property>
+-           <property name="text">
+-            <string> Ok </string>
+-           </property>
+-          </widget>
+-         </item>
+-        </layout>
+-       </item>
+       </layout>
+      </widget>
+     </widget>
+    </item>
++   <item>
++    <widget class="QFrame" name="frameSettingsFooter">
++     <property name="frameShape">
++      <enum>QFrame::NoFrame</enum>
++     </property>
++     <layout class="QHBoxLayout" name="horizontalLayout">
++      <property name="leftMargin">
++       <number>16</number>
++      </property>
++      <property name="topMargin">
++       <number>10</number>
++      </property>
++      <property name="rightMargin">
++       <number>16</number>
++      </property>
++      <property name="bottomMargin">
++       <number>10</number>
++      </property>
++      <item>
++       <spacer name="horizontalSpacer">
++        <property name="orientation">
++         <enum>Qt::Horizontal</enum>
++        </property>
++        <property name="sizeHint" stdset="0">
++         <size>
++          <width>40</width>
++          <height>20</height>
++         </size>
++        </property>
++       </spacer>
++      </item>
++      <item>
++       <widget class="QPushButton" name="pushButtonOk">
++        <property name="focusPolicy">
++         <enum>Qt::NoFocus</enum>
++        </property>
++        <property name="text">
++         <string>Done</string>
++        </property>
++       </widget>
++      </item>
++     </layout>
++    </widget>
++   </item>
+   </layout>
+  </widget>
+  <resources/>
+-- 
+2.34.1
+

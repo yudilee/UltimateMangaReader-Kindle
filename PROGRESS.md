@@ -254,3 +254,19 @@ pageStep dijaga `qMax(1, …)`).
 Yang perlu dicek di perangkat (belum bisa dijalankan dari host): cropping cover 2:3 di 3 kolom,
 ruang caption 64 px logika (judul 2 baris + subjudul), tile sumber terbalik dengan ikon berlatang
 putih, tombol "Updates" membuka dialog modal, dan exit hanya lewat More → Exit.
+
+## 17. Sesi 10 (14 Des): skala tipografi 300 dpi, cover, dialog Settings
+
+Dari agen UI: teks diperkecil (dasar 10→8pt, daftar/chapter/search 12→9,5pt, nav & pager 11→8,5–9pt,
+judul 16→12pt, label sumber 8→7pt), padding baris dirapatkan, teks paginator dipersingkat menjadi
+`1 / 3766 (24069)`, scrollbar 25→12px. Dialog Settings: judul di atas dan tombol Done di footer
+(di luar area scroll), ukuran 92%×88% layar.
+
+Perbaikan nyata yang ikut masuk: `MangaInfoWidget::updateCover()` dulu membagi dengan tinggi/lebar
+gambar tanpa memeriksa hasil decode → pembagian nol bila cover tidak ada/tak terbaca. Sekarang ada
+fallback `QImage()`, teks "No Cover", dan kotak 2:3 berbingkai.
+
+Catatan: **ikon belum ikut diperkecil** (ukuran mm ada di `src/sizes.h`, tidak berubah). Bila masih
+terasa besar, satu knob: turunkan `screenDPI` (108 → ~92) yang mengecilkan semua ikon/jarak
+sekaligus, atau kecilkan `mangasourceIconSize`/`menuIconSize`/`wifiIconSize`. Label sumber 7pt juga
+mungkin sekarang terlalu kecil — ubah di `eink.qss` (`QFrame#listViewSources`).
