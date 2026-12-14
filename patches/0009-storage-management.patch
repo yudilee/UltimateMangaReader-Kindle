@@ -1,13 +1,17 @@
-From 894e7e80e241c29036910d2f0807a7aad999d2d9 Mon Sep 17 00:00:00 2001
+From 923672dfa2161e87be19ac63cf9545abe9534f79 Mon Sep 17 00:00:00 2001
 From: yudilee <yudi@hartonomotor-group.com>
 Date: Mon, 14 Dec 2026 14:35:25 +0700
-Subject: [PATCH] Storage management: see the free space, cap the cache, keep a
- reserve
+Subject: [PATCH] Storage management: free space, cache breakdown per manga, a
+ cap and a reserve
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
 
-- The clear-cache dialog is now 'Storage' (Menu -> Storage): free space, total cache, and the split
-  between manga lists, page images and covers/infos, measured in one walk of cache/<source>/<hash>/
-  and refreshed after it draws. It warns when the free space is below the reserve, and the
-  '+ progress and favorites' button needs a second tap because it wipes the library.
+- The clear-cache dialog is now 'Storage' (Menu -> Storage): free space, total cache, the split
+  between manga lists, page images and covers/infos, and a per manga list of the pages on disk
+  ('Title · Source — N MB · K chapters', largest first) with a button that deletes the selected
+  manga's pages. It opens at 90% x 82% of the screen to fit the list, and the destructive
+  '+ progress and favorites' button needs a second tap.
 - Page images are the only unbounded part of the cache (a 1236x1648 gray JPEG at quality 85 is
   about 0.3-0.5 MB, a 20 page chapter 6-10 MB), so they are capped at CacheImagesLimitMb (150 MB):
   the least recently read mangas lose their pages, which are downloaded again when needed. Eviction
@@ -15,17 +19,17 @@ Subject: [PATCH] Storage management: see the free space, cap the cache, keep a
 - Downloads stop cleanly at StorageMinFreeMb (40 MB): DownloadFileJob fails with Error::Storage
   instead of filling the userstore, which would also break the app's own settings/progress writes.
 - A list update refuses to start below 80 MB free (an update rewrites every list).
-- At startup, below 150 MB free the app says so once, pointing at Menu -> Storage.
 ---
- src/downloadfilejob.cpp          | 21 +++++++
- src/mangalistupdater.cpp         | 13 +++++
- src/utils.cpp                    | 95 ++++++++++++++++++++++++++++++++
- src/utils.h                      | 27 +++++++++
- src/widgets/clearcachedialog.cpp | 46 +++++++++++++---
- src/widgets/clearcachedialog.h   |  4 ++
- src/widgets/mainwidget.cpp       | 16 ++++++
- src/widgets/menudialog.ui        |  2 +-
- 8 files changed, 215 insertions(+), 9 deletions(-)
+ src/downloadfilejob.cpp          |  21 +++++
+ src/mangalistupdater.cpp         |  13 +++
+ src/utils.cpp                    | 149 +++++++++++++++++++++++++++++++
+ src/utils.h                      |  42 +++++++++
+ src/widgets/clearcachedialog.cpp |  90 +++++++++++++++++--
+ src/widgets/clearcachedialog.h   |   5 ++
+ src/widgets/clearcachedialog.ui  |  17 ++++
+ src/widgets/mainwidget.cpp       |  16 ++++
+ src/widgets/menudialog.ui        |   2 +-
+ 9 files changed, 345 insertions(+), 10 deletions(-)
 
 diff --git a/src/downloadfilejob.cpp b/src/downloadfilejob.cpp
 index 2a2f17f..f4b9039 100644
@@ -96,18 +100,20 @@ index aa093c2..fc190b3 100644
      if (updating)
      {
 diff --git a/src/utils.cpp b/src/utils.cpp
-index ea83b7b..84fdeb3 100644
+index ea83b7b..566fa44 100644
 --- a/src/utils.cpp
 +++ b/src/utils.cpp
-@@ -1,5 +1,7 @@
+@@ -1,5 +1,9 @@
  #include "utils.h"
  
++#include "mangainfo.h"
++
 +#include <algorithm>
 +
  #include <unistd.h>
  
  #ifdef __ARM_NEON__
-@@ -72,6 +74,99 @@ bool removeDir(const QString& path, const QString& ignore)
+@@ -72,6 +76,151 @@ bool removeDir(const QString& path, const QString& ignore)
      return result;
  }
  
@@ -141,6 +147,58 @@ index ea83b7b..84fdeb3 100644
 +    breakdown.imagesMb = images / mb;
 +    breakdown.infosMb = infos / mb;
 +    return breakdown;
++}
++
++QList<DownloadedManga> listDownloadedMangas()
++{
++    QList<DownloadedManga> mangas;
++    const QDir cache(CONF.cacheDir);
++    for (const QFileInfo &sourceDir : cache.entryInfoList(QDir::Dirs | QDir::NoDotAndDotDot))
++    {
++        const QString sourceName = sourceDir.fileName();
++        if (sourceName == QLatin1String("mangalists") || sourceName == QLatin1String("sources"))
++            continue;
++
++        const QDir source(sourceDir.absoluteFilePath());
++        for (const QFileInfo &mangaDir : source.entryInfoList(QDir::Dirs | QDir::NoDotAndDotDot))
++        {
++            const QString imagesPath = mangaDir.absoluteFilePath() + "/images";
++            const QDir images(imagesPath);
++            if (!images.exists())
++                continue;
++
++            const auto files = images.entryInfoList(QDir::Files | QDir::Hidden);
++            if (files.isEmpty())
++                continue;
++
++            DownloadedManga manga;
++            manga.sourceName = sourceName;
++            manga.directory = mangaDir.absoluteFilePath();
++            manga.pages = files.size();
++            manga.imagesMb = dirSize(imagesPath + "/") / (1024 * 1024);
++
++            // the chapter of a page is the hash its file name starts with
++            QSet<QString> chapters;
++            qint64 lastWrite = 0;
++            for (const QFileInfo &file : files)
++            {
++                chapters.insert(file.fileName().section('_', 0, 0));
++                lastWrite = qMax(lastWrite, file.lastModified().toSecsSinceEpoch());
++            }
++            manga.chapters = chapters.size();
++            manga.lastRead = lastWrite;
++
++            // the title is in the info next to the images (the directory name is a hash)
++            const auto info = MangaInfo::deserialize(manga.directory + "/mangainfo.dat");
++            manga.title = info && !info->title.isEmpty() ? info->title : manga.directory.section('/', -1);
++
++            mangas.append(manga);
++        }
++    }
++
++    std::sort(mangas.begin(), mangas.end(),
++              [](const DownloadedManga &a, const DownloadedManga &b) { return a.imagesMb > b.imagesMb; });
++    return mangas;
 +}
 +
 +qint64 evictOldImages(qint64 limitMb)
@@ -208,10 +266,10 @@ index ea83b7b..84fdeb3 100644
  {
      qint64 size = dirSize(CONF.cacheDir) / 1024 / 1024;
 diff --git a/src/utils.h b/src/utils.h
-index a2efe35..dd0135e 100644
+index a2efe35..8f7ba75 100644
 --- a/src/utils.h
 +++ b/src/utils.h
-@@ -50,6 +50,33 @@ bool removeDir(const QString& path, const QString& ignore = "");
+@@ -50,6 +50,48 @@ bool removeDir(const QString& path, const QString& ignore = "");
  qint64 getCacheSize();
  qint64 getFreeSpace();
  
@@ -238,6 +296,21 @@ index a2efe35..dd0135e 100644
 +};
 +CacheBreakdown getCacheBreakdown();
 +
++// A manga with page images on disk: what the storage view lists, so the space can be attributed
++// and freed per manga instead of only in total.
++struct DownloadedManga
++{
++    QString title;
++    QString sourceName;
++    QString directory;  // <cache>/<source>/<hash of the manga>
++    qint64 imagesMb = 0;
++    int chapters = 0;   // chapters with at least one page on disk
++    int pages = 0;
++    qint64 lastRead = 0;
++};
++// The mangas that have pages on disk, the largest first.
++QList<DownloadedManga> listDownloadedMangas();
++
 +// Deletes the page images of the least recently read mangas until they take at most limitMb.
 +// Lists, covers, infos and the progress are never touched. Returns the MB it freed.
 +qint64 evictOldImages(qint64 limitMb);
@@ -246,12 +319,14 @@ index a2efe35..dd0135e 100644
  // The memory that is free or only holds caches the kernel drops when it needs the memory.
  unsigned long long getFreeSystemMemory();
 diff --git a/src/widgets/clearcachedialog.cpp b/src/widgets/clearcachedialog.cpp
-index b8af4c4..3a98b86 100644
+index b8af4c4..26271d1 100644
 --- a/src/widgets/clearcachedialog.cpp
 +++ b/src/widgets/clearcachedialog.cpp
-@@ -1,6 +1,9 @@
+@@ -1,6 +1,11 @@
  #include "clearcachedialog.h"
  
++#include <QDir>
++#include <QListWidgetItem>
 +#include <QTimer>
 +
  #include "ui_clearcachedialog.h"
@@ -259,16 +334,19 @@ index b8af4c4..3a98b86 100644
  
  ClearCacheDialog::ClearCacheDialog(QWidget* parent) : QDialog(parent), ui(new Ui::ClearCacheDialog)
  {
-@@ -17,6 +20,8 @@ ClearCacheDialog::~ClearCacheDialog()
+@@ -17,6 +22,11 @@ ClearCacheDialog::~ClearCacheDialog()
  void ClearCacheDialog::adjustUI()
  {
      ui->pushButtonCancel->setFixedHeight(SIZES.buttonSize);
 +    // the breakdown is a small table, monospace keeps the numbers in a column on the device font
 +    ui->labelCacheSize->setTextFormat(Qt::RichText);
++    ui->pushButtonClearSelected->setProperty("type", "borderless");
++    ui->pushButtonClearSelected->setFixedHeight(SIZES.buttonSize);
++    ui->listWidgetDownloads->setFont(QFont(QFont().family(), 8));
      ui->pushButtonClear1->setFixedHeight(SIZES.buttonSize);
      ui->pushButtonClear2->setFixedHeight(SIZES.buttonSize);
      ui->pushButtonClear3->setFixedHeight(SIZES.buttonSize);
-@@ -29,15 +34,17 @@ void ClearCacheDialog::adjustUI()
+@@ -29,15 +39,24 @@ void ClearCacheDialog::adjustUI()
      ui->pushButtonClearInvalidFavs->setProperty("type", "borderless");
  
      ui->labelTitle->setStyleSheet("font-size: 15pt");
@@ -282,15 +360,23 @@ index b8af4c4..3a98b86 100644
 -
 -                      .arg(getFreeSpace());
 -    ui->labelCacheSize->setText(str);
+-
 +    confirmClearAll = false;
 +    ui->pushButtonClear3->setText(QStringLiteral("+ progress and favorites"));
- 
++
++    // the list needs room: the buttons alone were 313x451
++    if (parentWidget())
++    {
++        const QRect geometry = parentWidget()->geometry();
++        resize(geometry.width() * 90 / 100, geometry.height() * 82 / 100);
++    }
++
 +    // the walk over the cache takes a moment with many mangas: draw first, then measure
 +    ui->labelCacheSize->setText(QStringLiteral("Calculating…"));
      QTimer::singleShot(0, this, &ClearCacheDialog::updateLabel);
  
      QDialog::open();
-@@ -45,10 +52,27 @@ void ClearCacheDialog::open()
+@@ -45,10 +64,57 @@ void ClearCacheDialog::open()
  
  void ClearCacheDialog::updateLabel()
  {
@@ -319,10 +405,40 @@ index b8af4c4..3a98b86 100644
 +        html += QStringLiteral("<br><br><b>Below %1 MB free downloads stop.</b>").arg(StorageMinFreeMb);
 +
 +    ui->labelCacheSize->setText(html);
++
++    // what the pages on disk are made of, largest manga first
++    ui->listWidgetDownloads->clear();
++    for (const DownloadedManga &manga : listDownloadedMangas())
++    {
++        auto *item = new QListWidgetItem(QStringLiteral("%1 · %2 — %3 MB · %4 ch")
++                                             .arg(manga.title, manga.sourceName)
++                                             .arg(manga.imagesMb)
++                                             .arg(manga.chapters));
++        item->setData(Qt::UserRole, manga.directory);
++        ui->listWidgetDownloads->addItem(item);
++    }
++    if (ui->listWidgetDownloads->count() == 0)
++        ui->listWidgetDownloads->addItem(QStringLiteral("No downloaded pages"));
++}
++
++void ClearCacheDialog::on_pushButtonClearSelected_clicked()
++{
++    const auto *item = ui->listWidgetDownloads->currentItem();
++    if (!item)
++        return;
++
++    const QString directory = item->data(Qt::UserRole).toString();
++    if (directory.isEmpty())
++        return;
++
++    if (QDir(directory + "/images").removeRecursively())
++        qDebug() << "Storage: deleted the pages in" << directory;
++
++    updateLabel();
  }
  
  void ClearCacheDialog::on_pushButtonCancel_clicked()
-@@ -68,6 +92,12 @@ void ClearCacheDialog::on_pushButtonClear2_clicked()
+@@ -68,6 +134,12 @@ void ClearCacheDialog::on_pushButtonClear2_clicked()
  
  void ClearCacheDialog::on_pushButtonClear3_clicked()
  {
@@ -336,10 +452,10 @@ index b8af4c4..3a98b86 100644
  }
  
 diff --git a/src/widgets/clearcachedialog.h b/src/widgets/clearcachedialog.h
-index 958290d..0a115aa 100644
+index 958290d..7280936 100644
 --- a/src/widgets/clearcachedialog.h
 +++ b/src/widgets/clearcachedialog.h
-@@ -21,6 +21,10 @@ public:
+@@ -21,8 +21,13 @@ public:
  
      void open() override;
  
@@ -349,7 +465,38 @@ index 958290d..0a115aa 100644
 +
  private slots:
      void on_pushButtonCancel_clicked();
++    void on_pushButtonClearSelected_clicked();
  
+     void on_pushButtonClear1_clicked();
+ 
+diff --git a/src/widgets/clearcachedialog.ui b/src/widgets/clearcachedialog.ui
+index 1df5f8e..80e4914 100644
+--- a/src/widgets/clearcachedialog.ui
++++ b/src/widgets/clearcachedialog.ui
+@@ -46,6 +46,23 @@
+      </property>
+     </widget>
+    </item>
++   <item>
++    <widget class="QListWidget" name="listWidgetDownloads">
++     <property name="minimumSize">
++      <size>
++       <width>0</width>
++       <height>150</height>
++      </size>
++     </property>
++    </widget>
++   </item>
++   <item>
++    <widget class="QPushButton" name="pushButtonClearSelected">
++     <property name="text">
++      <string>Delete the selected manga's pages</string>
++     </property>
++    </widget>
++   </item>
+    <item>
+     <spacer name="verticalSpacer">
+      <property name="orientation">
 diff --git a/src/widgets/mainwidget.cpp b/src/widgets/mainwidget.cpp
 index 2838144..e7e442a 100644
 --- a/src/widgets/mainwidget.cpp

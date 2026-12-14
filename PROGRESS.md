@@ -420,6 +420,10 @@ Build 14:35:13, deploy tertunda (Kindle ter-unmount).
 - Menu → **Storage** (dulu "Clear Downloads") sekarang menampilkan: ruang bebas, total cache, dan
   rinciannya (daftar manga / gambar halaman / cover & info). Dihitung dari satu penelusuran
   `cache/<sumber>/<hash>/` dan ditampilkan setelah dialog tergambar ("Calculating…").
+- **Daftar per manga**: "Judul · Sumber — N MB · K chapter" (terbesar dulu) dari file yang benar-benar
+  ada; chapter dihitung dari hash nama file halaman, judul dibaca dari `mangainfo.dat` di direktori
+  itu. Satu baris bisa dipilih lalu dihapus halamannya saja. Dialog membuka pada 90%×82% layar agar
+  daftarnya muat.
 - **Batas cache gambar halaman** (`CacheImagesLimitMb` = 150 MB): satu JPEG abu-abu 1236x1648 q85
   kira-kira 0,3–0,5 MB, jadi satu chapter 20 halaman = 6–10 MB dan seri panjang akan menelan seluruh
   userstore. Manga yang paling lama tidak dibaca kehilangan halaman-halamannya (halaman diunduh lagi
