@@ -81,7 +81,9 @@ With the Kindle mounted (the script refuses to run without the userstore):
 
 It checks what must be there, copies the app, the plugin, the trimmed Qt, the fonts, the CA
 bundle and the Lua sources, rebuilds the SONAME aliases (vfat has no symlinks) and verifies the
-result. `DEST`, `QT`, `PLUGIN`, `APP`, `SYSROOT` can be overridden from the environment.
+result. `DEST`, `QT`, `PLUGIN`, `APP`, `SYSROOT` can be overridden from the environment. The
+app's data in `bin/cache` (installed sources, manga lists, pages) and `bin/screensavers` is
+kept: only the files the script owns are replaced.
 
 On the device, KUAL shows three entries: *Reader* (stops the Amazon UI), *Paint test* and
 *Reader (UI kept, WiFi alive)*. The launcher logs to `/mnt/us/extensions/umr/umr.log`.
