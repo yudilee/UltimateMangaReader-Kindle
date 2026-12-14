@@ -1,21 +1,44 @@
-# Installing UltimateMangaReader on a Kindle Paperwhite (5th gen and newer)
+# UltimateMangaReader for the Kindle Paperwhite (5th gen and newer)
 
-What it needs: a jailbroken Kindle (any recent jailbreak) and **KUAL**. UMR runs as a KUAL
-extension, so it shows up in KUAL's own entry in the Kindle library.
+A manga reader ported to the Kindle, with 17 sources, offline downloads and a layout made for e-ink
+(4 tabs, cover grid, Miho-style reader). Indonesian and English sources are both included.
 
-1. Connect the Kindle over USB and copy the folder `extensions/umr/` from the release zip into the
-   `extensions/` folder of the Kindle's user storage (so you end up with `extensions/umr/bin/...`).
-2. Eject, open **KUAL** from the library and pick **1. UltimateMangaReader**.
-3. The first start takes a few seconds longer: the app installs its sources. Then Browse has the
-   sources and **Updates -> Update Manga Lists** downloads the catalogues.
+## What you need
 
-Notes:
+* a **jailbroken** Kindle,
+* **KUAL** (Kindle Unified Application Launcher) for the menu entry - optional, the library tile
+  works without it, but KUAL is the easiest way to see what is installed.
 
-* The game/framework stays up (the app takes the panel over and hands it back on exit), so the
-  Amazon UI is never stopped from the launcher side.
-* Wi-Fi is used as the Kindle has it; no proxy is required. In networks that block some sources
-  (indonesian ISPs block MangaDex/Comick/Mangakakalot), turn on **Settings -> Resolve blocked sites
-  (DNS over HTTPS)** or set **Proxy**.
-* The cache lives in `extensions/umr/bin/cache` (lists, covers, pages, settings). **Menu -> Storage**
-  shows what it takes and frees it; page images are capped so the user storage doesn't fill up.
-* To uninstall, delete `extensions/umr`.
+## Installing
+
+1. Connect the Kindle over USB.
+2. Copy **both** folders from this zip into the root of the Kindle's user storage
+   (the folder that already contains `extensions/` and `documents/`), so you end up with:
+   ```
+   extensions/umr/bin/UltimateMangaReader      the app, its Qt, plugins, fonts, certs and sources
+   documents/umr.sh + umr.sh.sdr/              the "Ultimate Manga Reader" book in your library
+   ```
+3. Eject, then **restart the Kindle once** so it indexes the new tile.
+4. Tap **Ultimate Manga Reader** in your library (or KUAL -> *1. UltimateMangaReader*).
+
+First start needs no network: the 17 sources are bundled. Go to **Updates -> Update Manga Lists**
+and pick **Missing** (or a language pill) to download the catalogues - that is the only step that
+uses Wi-Fi besides reading.
+
+## Reading
+
+* **Browse**: `Source [LANG] v` opens the picker (All / EN / ID, pinned sources, cached counts);
+  `All` searches every downloaded catalogue at once; `↻` updates just the current source.
+* **Library**: favourites and the download list, with a cover grid.
+* **Updates**: per-source update with progress.
+* **More**: settings, storage, source manager, proxy, DoH.
+
+## Notes
+
+* The Amazon UI keeps running (it is never stopped from the launcher side); on exit the reader hands
+  the panel back.
+* In networks that block some sources (some Indonesian ISPs block MangaDex/Comick/Mangakakalot),
+  enable **Settings -> Resolve blocked sites (DNS over HTTPS)** or set a **Proxy**.
+* Cache lives in `extensions/umr/bin/cache` (lists, covers, pages, settings). **Menu -> Storage**
+  shows the breakdown, frees space, and page images are capped so storage does not fill up.
+* To uninstall: delete `extensions/umr` and `documents/umr.sh*`.
