@@ -1,0 +1,699 @@
+From bb6f3182c7fb379fe7bd1077e17ba76307d967d1 Mon Sep 17 00:00:00 2001
+From: yudilee <yudi@hartonomotor-group.com>
+Date: Mon, 14 Dec 2026 13:10:21 +0700
+Subject: [PATCH] Fix the reader Back button, frontlight scale, keyboard,
+ updater dialog and covers
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+- Reader Back was white-on-white: the MangaReaderWidget (and its container) carried a bare
+  'background-color:white' stylesheet, which Qt applies to every descendant, so it painted over the
+  black primary pill. Both inline stylesheets are gone.
+- Frontlight: the backend now exposes Amazon's 0..24 scale instead of the raw 0..2047 node, so the
+  +/- buttons and the slider have 25 usable steps; the white node is scaled to max_brightness and
+  the amber node is written inverted (sun side warmer). The first setFrontlight() with 0 still keeps
+  the system level, but once the user touches the slider, 0 is allowed.
+- Settings: a frontLight value stored by an older build (0..2047) is treated as unset, because with
+  the new range it would otherwise clamp to full brightness; the app now clamps to the device range.
+- Keyboard: compact layout (36% of the width), rounded keycaps, black Go/Shift, Hide/⌫/‹/› keys.
+- Update Manga Lists: divided header, 86% centered layout, outlined Cancel and black Update/Done.
+- Covers: downloadCover() now serializes the info after a successful download (the path was only in
+  memory, so a restart forgot it and the cover was never fetched again) and loadInfo() retries the
+  download for a cached info whose cover file is missing; failures are logged.
+- eink.qss: another notch down (QWidget 7pt, lists 8.5pt, nav 8pt, pager 7.5pt).
+---
+ eink.qss                               |  39 ++++----
+ src/device_kindle.cpp                  |  38 ++++---
+ src/mangarepository.cpp                |   4 +
+ src/widgets/homewidget.cpp             |  17 ++--
+ src/widgets/mainwidget.cpp             |  26 +++--
+ src/widgets/mainwidget.ui              |   6 +-
+ src/widgets/mangainfowidget.cpp        |  17 ++--
+ src/widgets/mangareaderwidget.cpp      |  14 +--
+ src/widgets/mangareaderwidget.ui       |   3 -
+ src/widgets/updatemangalistsdialog.cpp |  24 ++++-
+ src/widgets/virtualkeyboard.cpp        | 133 ++++++++++---------------
+ 11 files changed, 168 insertions(+), 153 deletions(-)
+
+diff --git a/eink.qss b/eink.qss
+index 9c1652d..59dd603 100644
+--- a/eink.qss
++++ b/eink.qss
+@@ -23,12 +23,12 @@ QPushButton[type="borderless"]:pressed
+ QLabel[type="mangainfolabel"]
+ {
+     font-weight: bold;
+-    font-size: 8pt;
++    font-size: 7pt;
+ }
+ 
+ QLabel[type="mangainfocontent"]
+ {
+-    font-size: 8pt;
++    font-size: 7pt;
+ }
+ 
+ QFrame#frameHeader
+@@ -40,7 +40,7 @@ QFrame#listViewSources
+ {
+     border: none;
+     border-bottom: 1px solid black;
+-    font-size: 7pt;
++    font-size: 6.5pt;
+     outline: none;
+     padding: 2px 6px;
+ }
+@@ -49,12 +49,12 @@ QListView#listViewMangas
+ {
+     border: none;
+     padding: 2px 8px;
+-    font-size: 9.5pt;
++    font-size: 8.5pt;
+ }
+ 
+ QListView#listViewMangas::item
+ {
+-    padding: 7px 6px;
++    padding: 6px 6px;
+     border-bottom: 1px solid #cccccc;
+ }
+ 
+@@ -62,12 +62,12 @@ QFrame#listViewChapters
+ {
+     border: none;
+     padding: 2px 8px;
+-    font-size: 9.5pt;
++    font-size: 8.5pt;
+ }
+ 
+ QListView#listViewChapters::item
+ {
+-    padding: 7px 6px;
++    padding: 6px 6px;
+     border-bottom: 1px solid #cccccc;
+ }
+ 
+@@ -117,8 +117,8 @@ QPushButton[type="navtab"]
+     color: black;
+     border: 1px solid transparent;
+     border-radius: 10px;
+-    padding: 4px 6px;
+-    font-size: 9pt;
++    padding: 3px 6px;
++    font-size: 8pt;
+     outline: none;
+ }
+ 
+@@ -142,8 +142,8 @@ QPushButton[type="primary"]
+     color: white;
+     border: 2px solid black;
+     border-radius: 10px;
+-    padding: 6px 18px;
+-    font-size: 9.5pt;
++    padding: 5px 16px;
++    font-size: 8.5pt;
+     font-weight: bold;
+     outline: none;
+ }
+@@ -160,8 +160,8 @@ QPushButton[type="pager"]
+     color: black;
+     border: 2px solid black;
+     border-radius: 8px;
+-    padding: 4px 14px;
+-    font-size: 8.5pt;
++    padding: 3px 12px;
++    font-size: 7.5pt;
+     font-weight: bold;
+     outline: none;
+ }
+@@ -203,8 +203,8 @@ QLineEdit#lineEditFilter
+     border-bottom-left-radius: 8px;
+     border-top-right-radius: 0;
+     border-bottom-right-radius: 0;
+-    padding: 4px 10px;
+-    font-size: 9.5pt;
++    padding: 3px 8px;
++    font-size: 8.5pt;
+ }
+ 
+ QFrame#searchButtonFrame
+@@ -216,7 +216,7 @@ QFrame#searchButtonFrame
+ 
+ QPushButton#pushButtonFilterClear
+ {
+-    font-size: 11pt;
++    font-size: 10pt;
+ }
+ 
+ 
+@@ -225,7 +225,12 @@ QWidget
+     background-color: white;
+     selection-color: white;
+     selection-background-color: black;
+-    font-size: 8pt;
++    font-size: 7pt;
++}
++
++MangaReaderWidget
++{
++    background-color: white;
+ }
+ 
+ QMenu
+diff --git a/src/device_kindle.cpp b/src/device_kindle.cpp
+index d0ea85c..16a49c3 100644
+--- a/src/device_kindle.cpp
++++ b/src/device_kindle.cpp
+@@ -140,16 +140,13 @@ public:
+         const QString white = whiteBrightnessNode();
+         if (white.isEmpty())
+             return fl;
++        // Expose Amazon's 0..24 scale instead of raw 0..2047 so +/- step buttons and the slider
++        // move by perceptible increments instead of 1/2047.
+         fl.available = true;
+         fl.min = 0;
+-        const int max = readInt(QFileInfo(white).absolutePath() + "/max_brightness", 255);
+-        fl.max = max > 0 ? max : 255;
++        fl.max = 24;
+         fl.naturalMin = 0;
+-        const QString amber = amberBrightnessNode();
+-        if (!amber.isEmpty()) {
+-            const int amberMax = readInt(QFileInfo(amber).absolutePath() + "/max_brightness", fl.max);
+-            fl.naturalMax = amberMax > 0 ? amberMax : fl.max;
+-        }
++        fl.naturalMax = amberBrightnessNode().isEmpty() ? 0 : 24;
+         return fl;
+     }
+ 
+@@ -158,17 +155,29 @@ public:
+         const QString white = whiteBrightnessNode();
+         if (white.isEmpty())
+             return;
+-        // A fresh install has no saved frontlight level and pushes 0, which on this panel means
+-        // "backlight off" - the screen goes dark and looks broken. Keep whatever the system set
+-        // instead of forcing darkness on a device that is perfectly readable without the light.
+-        if (light <= 0) {
++        // On first startup with fresh settings (light == 0), keep whatever the system had instead
++        // of forcing the screen dark. Once the user adjusts the slider, allow sliding down to 0.
++        if (!frontlightInitialized && light <= 0) {
++            frontlightInitialized = true;
+             rememberFrontlight();
+             return;
+         }
+-        writeText(white, QByteArray::number(light));
++        frontlightInitialized = true;
++        rememberFrontlight();
++
++        const int whiteMax = readInt(QFileInfo(white).absolutePath() + "/max_brightness", 2047);
++        const int scaledWhite = qBound(0, light, 24) * (whiteMax > 0 ? whiteMax : 2047) / 24;
++        writeText(white, QByteArray::number(scaledWhite));
++
+         const QString amber = amberBrightnessNode();
+-        if (!amber.isEmpty())
+-            writeText(amber, QByteArray::number(naturalLight));
++        if (!amber.isEmpty()) {
++            const int amberMax = readInt(QFileInfo(amber).absolutePath() + "/max_brightness", 2047);
++            // MangaReaderWidget inverts the comfort-light slider (Kobo: 0 = warmest, max = coolest),
++            // whereas Kindle's amber node is 0 = cool, max = warmest.
++            const int warmth = 24 - qBound(0, naturalLight, 24);
++            const int scaledAmber = warmth * (amberMax > 0 ? amberMax : 2047) / 24;
++            writeText(amber, QByteArray::number(scaledAmber));
++        }
+     }
+ 
+     void frontlightOff() override
+@@ -383,6 +392,7 @@ private:
+ 
+     mutable int savedWhite = -1;
+     mutable int savedAmber = -1;
++    bool frontlightInitialized = false;
+     static QString ipv4Of(const QString &iface)
+     {
+         const QByteArray out =
+diff --git a/src/mangarepository.cpp b/src/mangarepository.cpp
+index 14584e5..d7140ab 100644
+--- a/src/mangarepository.cpp
++++ b/src/mangarepository.cpp
+@@ -80,6 +80,8 @@ Task<Result<QSharedPointer<MangaInfo>>> MangaRepository::loadInfo(QString source
+     {
+         if (update)
+             updateInfo(info);
++        else if (!info->coverUrl.isEmpty() && (info->coverPath.isEmpty() || !QFile::exists(info->coverPath)))
++            downloadCover(info, {}, false);
+ 
+         co_return info;
+     }
+@@ -345,12 +347,14 @@ Task<> MangaRepository::downloadCover(QSharedPointer<MangaInfo> info, QStringLis
+         request.maxRetryDelay = 2000;
+         if (co_await networkManager->downloadAsFile(request, info->coverPath))
+         {
++            info->serialize();
+             // the favorites make a new thumbnail when they show it (on a worker thread)
+             QFile::remove(info->coverThumbnailPath());
+             info->sendCoverLoaded();
+             co_return;
+         }
+     }
++    qDebug() << "Cover download failed for" << info->title << "url:" << info->coverUrl;
+ }
+ 
+ // The page files of a chapter start with the hash of its url.
+diff --git a/src/widgets/homewidget.cpp b/src/widgets/homewidget.cpp
+index 0089f85..6926470 100644
+--- a/src/widgets/homewidget.cpp
++++ b/src/widgets/homewidget.cpp
+@@ -46,16 +46,17 @@ void HomeWidget::adjustUI()
+     ui->pushButtonNextPage->setProperty("type", "pager");
+     ui->lineEditFilter->setPlaceholderText(QStringLiteral("Search manga..."));
+ 
+-    ui->pushButtonFilter->setFixedHeight(SIZES.buttonSize + 6);
+-    ui->pushButtonFilterClear->setFixedHeight(SIZES.buttonSize + 6);
+-    ui->pushButtonUpdateLists->setFixedHeight(SIZES.buttonSize + 14);
+-    ui->pushButtonPrevPage->setFixedHeight(SIZES.buttonSize + 6);
+-    ui->pushButtonNextPage->setFixedHeight(SIZES.buttonSize + 6);
++    ui->pushButtonFilter->setFixedHeight(SIZES.buttonSize);
++    ui->pushButtonFilterClear->setFixedHeight(SIZES.buttonSize);
++    ui->pushButtonUpdateLists->setFixedHeight(SIZES.buttonSize + 8);
++    ui->pushButtonPrevPage->setFixedHeight(SIZES.buttonSize);
++    ui->pushButtonNextPage->setFixedHeight(SIZES.buttonSize);
+ 
+     ui->listViewSources->setFlow(QListView::LeftToRight);
+     ui->listViewSources->setWrapping(false);
+-    ui->listViewSources->setFixedHeight(SIZES.listSourcesHeight + 8);
+-    ui->listViewSources->setIconSize(QSize(SIZES.mangasourceIconSize, SIZES.mangasourceIconSize));
++    ui->listViewSources->setFixedHeight(SIZES.listSourcesHeight - 4);
++    ui->listViewSources->setIconSize(
++        QSize(SIZES.mangasourceIconSize * 85 / 100, SIZES.mangasourceIconSize * 85 / 100));
+ 
+     ui->listViewMangas->setFocusPolicy(Qt::FocusPolicy::NoFocus);
+     ui->listViewMangas->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+@@ -126,7 +127,7 @@ void HomeWidget::resizeEvent(QResizeEvent *event)
+ // Single-row horizontal source strip so the search bar and manga list stay near the top.
+ void HomeWidget::adjustSourcesHeight()
+ {
+-    ui->listViewSources->setFixedHeight(SIZES.listSourcesHeight + 8);
++    ui->listViewSources->setFixedHeight(SIZES.listSourcesHeight - 4);
+ }
+ 
+ void HomeWidget::on_listViewSources_clicked(const QModelIndex &index)
+diff --git a/src/widgets/mainwidget.cpp b/src/widgets/mainwidget.cpp
+index 00531d0..29a41eb 100644
+--- a/src/widgets/mainwidget.cpp
++++ b/src/widgets/mainwidget.cpp
+@@ -282,7 +282,7 @@ MainWidget::~MainWidget()
+ 
+ void MainWidget::adjustUI()
+ {
+-    const int navHeight = SIZES.buttonSize + 14;
++    const int navHeight = SIZES.buttonSize + 4;
+     for (QPushButton *btn :
+          {ui->pushButtonFavorites, ui->pushButtonHome, ui->pushButtonUpdates, ui->pushButtonMore})
+     {
+@@ -295,7 +295,7 @@ void MainWidget::adjustUI()
+     ui->toolButtonMenu->setIconSize(QSize(SIZES.menuIconSize, SIZES.menuIconSize));
+     ui->toolButtonWifiIcon->setIconSize(QSize(SIZES.wifiIconSize, SIZES.wifiIconSize));
+ 
+-    ui->labelTitle->setStyleSheet("font-size: 12pt; font-weight: bold;");
++    ui->labelTitle->setStyleSheet("font-size: 10.5pt; font-weight: bold;");
+ 
+     updateNavBarState(HomeTab);
+ 
+@@ -475,12 +475,22 @@ void MainWidget::updateDitheringMode()
+ 
+ void MainWidget::setupFrontLight()
+ {
+-    setFrontLight(core->settings.lightValue, core->settings.comflightValue);
+-
+-    auto frontlight = Device::get().frontlight();
+-    ui->mangaReaderWidget->setFrontLightPanelState(frontlight.min, frontlight.max, core->settings.lightValue,
+-                                                   frontlight.naturalMin, frontlight.naturalMax,
+-                                                   core->settings.comflightValue);
++    const auto frontlight = Device::get().frontlight();
++    // The Kindle backend exposes Amazon's 0..24 frontlight scale where it used to expose the raw
++    // 0..2047 brightness nodes, so a settings file from before that change holds values far above
++    // the new maximum. Treat those as unset (0 keeps whatever the system set) instead of clamping
++    // them to full brightness.
++    const int light = frontlight.max > 0 && core->settings.lightValue > frontlight.max
++                          ? frontlight.min
++                          : qBound(frontlight.min, core->settings.lightValue, frontlight.max);
++    const int comflight = frontlight.naturalMax > 0 && core->settings.comflightValue > frontlight.naturalMax
++                              ? frontlight.naturalMin
++                              : qBound(frontlight.naturalMin, core->settings.comflightValue,
++                                       frontlight.naturalMax > 0 ? frontlight.naturalMax : frontlight.naturalMin);
++    setFrontLight(light, comflight);
++
++    ui->mangaReaderWidget->setFrontLightPanelState(frontlight.min, frontlight.max, light, frontlight.naturalMin,
++                                                   frontlight.naturalMax, comflight);
+ }
+ 
+ void MainWidget::setFrontLight(int light, int comflight)
+diff --git a/src/widgets/mainwidget.ui b/src/widgets/mainwidget.ui
+index f63abfd..322a944 100644
+--- a/src/widgets/mainwidget.ui
++++ b/src/widgets/mainwidget.ui
+@@ -216,11 +216,7 @@
+      </widget>
+      <widget class="MangaInfoWidget" name="mangaInfoWidget"/>
+      <widget class="FavoritesWidget" name="favoritesWidget"/>
+-     <widget class="MangaReaderWidget" name="mangaReaderWidget">
+-      <property name="styleSheet">
+-       <string notr="true">background-color:white;</string>
+-      </property>
+-     </widget>
++     <widget class="MangaReaderWidget" name="mangaReaderWidget"/>
+     </widget>
+    </item>
+    <item>
+diff --git a/src/widgets/mangainfowidget.cpp b/src/widgets/mangainfowidget.cpp
+index 7c74043..6f29ca5 100644
+--- a/src/widgets/mangainfowidget.cpp
++++ b/src/widgets/mangainfowidget.cpp
+@@ -29,11 +29,11 @@ void MangaInfoWidget::adjustUI()
+     ui->pushButtonChapterPrev->setProperty("type", "pager");
+     ui->pushButtonChapterNext->setProperty("type", "pager");
+ 
+-    ui->pushButtonReadContinue->setFixedHeight(SIZES.buttonSize + 12);
+-    ui->pushButtonReadFirst->setFixedHeight(SIZES.buttonSize + 12);
+-    ui->pushButtonReadLatest->setFixedHeight(SIZES.buttonSize + 12);
+-    ui->pushButtonChapterPrev->setFixedHeight(SIZES.buttonSize + 6);
+-    ui->pushButtonChapterNext->setFixedHeight(SIZES.buttonSize + 6);
++    ui->pushButtonReadContinue->setFixedHeight(SIZES.buttonSize + 4);
++    ui->pushButtonReadFirst->setFixedHeight(SIZES.buttonSize + 4);
++    ui->pushButtonReadLatest->setFixedHeight(SIZES.buttonSize + 4);
++    ui->pushButtonChapterPrev->setFixedHeight(SIZES.buttonSize);
++    ui->pushButtonChapterNext->setFixedHeight(SIZES.buttonSize);
+ 
+     ui->toolButtonAddFavorites->setFixedSize(SIZES.buttonSizeToggleFavorite, SIZES.buttonSizeToggleFavorite);
+     ui->toolButtonAddFavorites->setIconSize(
+@@ -44,11 +44,11 @@ void MangaInfoWidget::adjustUI()
+ 
+     ui->labelMangaInfoCover->setScaledContents(false);
+     ui->labelMangaInfoCover->setAlignment(Qt::AlignCenter);
+-    ui->labelMangaInfoCover->setFixedSize(qMax(210, SIZES.coverWidth), qMax(300, SIZES.coverHeight));
++    ui->labelMangaInfoCover->setFixedSize(175, 250);
+     ui->labelMangaInfoCover->setStyleSheet(
+         QStringLiteral("border: 2px solid black; background: white; color: #666666; font-size: 8pt;"));
+ 
+-    ui->labelMangaInfoTitle->setStyleSheet(QStringLiteral("font-size: 12pt; font-weight: bold;"));
++    ui->labelMangaInfoTitle->setStyleSheet(QStringLiteral("font-size: 10.5pt; font-weight: bold;"));
+     ui->labelChaptersHeader->setStyleSheet(
+         QStringLiteral("font-size: 9pt; font-weight: bold; padding: 6px 12px 2px 12px;"));
+     ui->pushButtonToggleSummary->setStyleSheet(QStringLiteral("font-size: 7.5pt; font-weight: bold;"));
+@@ -114,7 +114,7 @@ void MangaInfoWidget::updateManga(bool)
+ 
+ void MangaInfoWidget::updateCover()
+ {
+-    const QSize boxSize(qMax(210, SIZES.coverWidth), qMax(300, SIZES.coverHeight));
++    const QSize boxSize(175, 250);
+     ui->labelMangaInfoCover->setFixedSize(boxSize);
+ 
+     if (!currentmanga || currentmanga->coverPath.isEmpty() || !QFile::exists(currentmanga->coverPath))
+@@ -139,6 +139,7 @@ void MangaInfoWidget::updateCover()
+     const QPixmap scaled = QPixmap::fromImage(decoded).scaled(inner, Qt::KeepAspectRatio, Qt::SmoothTransformation);
+     ui->labelMangaInfoCover->setText(QString());
+     ui->labelMangaInfoCover->setPixmap(scaled);
++    ui->labelMangaInfoCover->update();
+ }
+ 
+ void MangaInfoWidget::updateInfos()
+diff --git a/src/widgets/mangareaderwidget.cpp b/src/widgets/mangareaderwidget.cpp
+index f2fc6e6..64dbfb5 100644
+--- a/src/widgets/mangareaderwidget.cpp
++++ b/src/widgets/mangareaderwidget.cpp
+@@ -67,17 +67,17 @@ void MangaReaderWidget::adjustUI()
+     ui->pushButtonReaderHome->setProperty("type", "pager");
+     ui->pushButtonReaderGoto->setProperty("type", "pager");
+ 
+-    ui->pushButtonReaderBack->setFixedHeight(SIZES.buttonSize + 12);
+-    ui->pushButtonReaderFavorites->setFixedHeight(SIZES.buttonSize + 12);
+-    ui->pushButtonReaderHome->setFixedHeight(SIZES.buttonSize + 12);
+-    ui->pushButtonReaderGoto->setFixedHeight(SIZES.buttonSize + 8);
++    ui->pushButtonReaderBack->setFixedHeight(SIZES.buttonSize + 2);
++    ui->pushButtonReaderFavorites->setFixedHeight(SIZES.buttonSize + 2);
++    ui->pushButtonReaderHome->setFixedHeight(SIZES.buttonSize + 2);
++    ui->pushButtonReaderGoto->setFixedHeight(SIZES.buttonSize);
+ 
+     ui->horizontalSliderLight->setFixedHeight(SIZES.resourceIconSize);
+     ui->horizontalSliderComfLight->setFixedHeight(SIZES.resourceIconSize);
+ 
+-    ui->labelTime->setStyleSheet(QStringLiteral("font-size: 13pt; font-weight: bold;"));
+-    ui->labelReaderChapter->setStyleSheet(QStringLiteral("font-size: 11pt; font-weight: bold;"));
+-    ui->labelReaderPage->setStyleSheet(QStringLiteral("font-size: 11pt; font-weight: bold;"));
++    ui->labelTime->setStyleSheet(QStringLiteral("font-size: 10pt; font-weight: bold;"));
++    ui->labelReaderChapter->setStyleSheet(QStringLiteral("font-size: 8.5pt; font-weight: bold;"));
++    ui->labelReaderPage->setStyleSheet(QStringLiteral("font-size: 8.5pt; font-weight: bold;"));
+ 
+     ui->toolButtonLessLight->setFixedSize(QSize(SIZES.lightIconSize, SIZES.lightIconSize));
+     ui->toolButtonMoreLight->setFixedSize(QSize(SIZES.lightIconSize, SIZES.lightIconSize));
+diff --git a/src/widgets/mangareaderwidget.ui b/src/widgets/mangareaderwidget.ui
+index da3637d..992d304 100644
+--- a/src/widgets/mangareaderwidget.ui
++++ b/src/widgets/mangareaderwidget.ui
+@@ -13,9 +13,6 @@
+   <property name="windowTitle">
+    <string>Form</string>
+   </property>
+-  <property name="styleSheet">
+-   <string notr="true">background-color:white;</string>
+-  </property>
+   <layout class="QHBoxLayout" name="horizontalLayout_8">
+    <property name="spacing">
+     <number>0</number>
+diff --git a/src/widgets/updatemangalistsdialog.cpp b/src/widgets/updatemangalistsdialog.cpp
+index a9f6dab..28de143 100644
+--- a/src/widgets/updatemangalistsdialog.cpp
++++ b/src/widgets/updatemangalistsdialog.cpp
+@@ -12,9 +12,17 @@ UpdateMangaListsDialog::UpdateMangaListsDialog(SourceRegistry *sources, QWidget
+ {
+     ui->setupUi(this);
+ 
+-    ui->pushButtonCancel->setFixedHeight(SIZES.buttonSize);
+-    ui->pushButtonOk->setFixedHeight(SIZES.buttonSize);
+-    ui->labelTitle->setStyleSheet("font-size: 15pt");
++    ui->pushButtonCancel->setProperty("type", "pager");
++    ui->pushButtonOk->setProperty("type", "primary");
++    ui->pushButtonFinish->setProperty("type", "primary");
++
++    ui->pushButtonCancel->setFixedHeight(SIZES.buttonSize + 6);
++    ui->pushButtonOk->setFixedHeight(SIZES.buttonSize + 6);
++    ui->pushButtonFinish->setFixedHeight(SIZES.buttonSize + 6);
++    ui->pushButtonCancel->setText(QStringLiteral("Cancel"));
++    ui->pushButtonFinish->setText(QStringLiteral("Done"));
++    ui->labelTitle->setStyleSheet(
++        QStringLiteral("font-size: 11pt; font-weight: bold; border-bottom: 2px solid black; padding: 8px;"));
+ 
+     auto sourceList = new SourceCheckList(this->sources, ui->frameMangaSources);
+     sourceList->layout()->setSpacing(ui->frameMangaSources->layout()->spacing());
+@@ -29,6 +37,14 @@ UpdateMangaListsDialog::~UpdateMangaListsDialog()
+ void UpdateMangaListsDialog::open()
+ {
+     resetUI();
++    if (parentWidget())
++    {
++        QRect sg = parentWidget()->geometry();
++        const int w = sg.width() * 86 / 100;
++        resize(w, sizeHint().height());
++        move(parentWidget()->x() + (sg.width() - width()) / 2,
++             parentWidget()->y() + (sg.height() - height()) / 2);
++    }
+     QDialog::open();
+ }
+ 
+@@ -36,7 +52,7 @@ void UpdateMangaListsDialog::resetUI()
+ {
+     // all of them, but the ones an unfinished update completed (below)
+     sources->selectAll();
+-    ui->pushButtonOk->setText(" Ok ");
++    ui->pushButtonOk->setText(QStringLiteral("Update"));
+     ui->pushButtonOk->show();
+     ui->pushButtonCancel->show();
+     ui->pushButtonFinish->hide();
+diff --git a/src/widgets/virtualkeyboard.cpp b/src/widgets/virtualkeyboard.cpp
+index dc575d9..abb2a41 100644
+--- a/src/widgets/virtualkeyboard.cpp
++++ b/src/widgets/virtualkeyboard.cpp
+@@ -4,7 +4,7 @@
+ #include <QPaintEvent>
+ #include <QPainter>
+ 
+-const int VirtualKeyboard::gap = 3;
++const int VirtualKeyboard::gap = 6;
+ const int VirtualKeyboard::width = VIRTUAL_KEYBOARD_WIDTH;
+ const int VirtualKeyboard::height = VIRTUAL_KEYBOARD_HEIGHT;
+ 
+@@ -40,7 +40,7 @@ VirtualKeyboard::VirtualKeyboard(QWidget* parent)
+     keys.push_back(VirtualKey(7, 0, 1, 1, Qt::Key_8, "8", "*"));
+     keys.push_back(VirtualKey(8, 0, 1, 1, Qt::Key_9, "9", "("));
+     keys.push_back(VirtualKey(9, 0, 1, 1, Qt::Key_0, "0", ")"));
+-    keys.push_back(VirtualKey(10, 0, 1, 1, Qt::Key_Close, "\0", "\0", "close"));
++    keys.push_back(VirtualKey(10, 0, 1, 1, Qt::Key_Close, "Hide", "Hide"));
+     int keyCloseIndex = keys.size() - 1;
+ 
+     keys.push_back(VirtualKey(0, 1, 1, 1, Qt::Key_Q, "q", "Q"));
+@@ -53,7 +53,7 @@ VirtualKeyboard::VirtualKeyboard(QWidget* parent)
+     keys.push_back(VirtualKey(7, 1, 1, 1, Qt::Key_I, "i", "I"));
+     keys.push_back(VirtualKey(8, 1, 1, 1, Qt::Key_O, "o", "O"));
+     keys.push_back(VirtualKey(9, 1, 1, 1, Qt::Key_P, "p", "P"));
+-    keys.push_back(VirtualKey(10, 1, 1, 1, Qt::Key_Backspace, "", "", "delete"));
++    keys.push_back(VirtualKey(10, 1, 1, 1, Qt::Key_Backspace, "⌫", "⌫"));
+ 
+     keys.push_back(VirtualKey(0, 2, 1, 1, Qt::Key_A, "a", "A"));
+     keys.push_back(VirtualKey(1, 2, 1, 1, Qt::Key_S, "s", "S"));
+@@ -64,33 +64,29 @@ VirtualKeyboard::VirtualKeyboard(QWidget* parent)
+     keys.push_back(VirtualKey(6, 2, 1, 1, Qt::Key_J, "j", "J"));
+     keys.push_back(VirtualKey(7, 2, 1, 1, Qt::Key_K, "k", "K"));
+     keys.push_back(VirtualKey(8, 2, 1, 1, Qt::Key_L, "l", "L"));
+-    keys.push_back(VirtualKey(9, 2, 1, 1, Qt::Key_Semicolon, ":", ";"));
+-    keys.push_back(VirtualKey(10, 2, 1, 1, Qt::Key_Return, "", "", "enter"));
+-
+-    keys.push_back(VirtualKey(0, 3, 1, 1, Qt::Key_Z, "z", "Z"));
+-    keys.push_back(VirtualKey(1, 3, 1, 1, Qt::Key_X, "x", "X"));
+-    keys.push_back(VirtualKey(2, 3, 1, 1, Qt::Key_C, "c", "C"));
+-    keys.push_back(VirtualKey(3, 3, 1, 1, Qt::Key_V, "v", "V"));
+-    keys.push_back(VirtualKey(4, 3, 1, 1, Qt::Key_B, "b", "B"));
+-    keys.push_back(VirtualKey(5, 3, 1, 1, Qt::Key_N, "n", "N"));
+-    keys.push_back(VirtualKey(6, 3, 1, 1, Qt::Key_M, "m", "M"));
+-    keys.push_back(VirtualKey(7, 3, 1, 1, Qt::Key_Apostrophe, "'", "\""));
+-    keys.push_back(VirtualKey(8, 3, 1, 1, Qt::Key_Comma, ".", ","));
+-    keys.push_back(VirtualKey(9, 3, 1, 1, Qt::Key_Up, "", "", "up"));
+-    keys.push_back(VirtualKey(10, 3, 1, 1, Qt::Key_Plus, "-", "+"));
+-
+-    keys.push_back(VirtualKey(0, 4, 1, 1, Qt::Key_Shift, "", "", "shift0"));
+-    shiftKeyIndex = keys.size() - 1;
++    keys.push_back(VirtualKey(9, 2, 1, 1, Qt::Key_Minus, "-", "+"));
++    keys.push_back(VirtualKey(10, 2, 1, 1, Qt::Key_Return, "Go", "Go"));
+ 
+-    keys.push_back(VirtualKey(1, 4, 1, 1, Qt::Key_Mode_switch, "", "", "language"));
+-    keys.push_back(VirtualKey(2, 4, 1, 1, Qt::Key_BraceLeft, "[", "{"));
+-    keys.push_back(VirtualKey(3, 4, 1, 1, Qt::Key_BraceRight, "]", "}"));
+-    keys.push_back(VirtualKey(4, 4, 2, 1, Qt::Key_Space, " ", " "));
+-    keys.push_back(VirtualKey(6, 4, 1, 1, Qt::Key_Question, "?", "/"));
++    keys.push_back(VirtualKey(0, 3, 1, 1, Qt::Key_Shift, "⇧", "⇪"));
++    shiftKeyIndex = keys.size() - 1;
++    keys.push_back(VirtualKey(1, 3, 1, 1, Qt::Key_Z, "z", "Z"));
++    keys.push_back(VirtualKey(2, 3, 1, 1, Qt::Key_X, "x", "X"));
++    keys.push_back(VirtualKey(3, 3, 1, 1, Qt::Key_C, "c", "C"));
++    keys.push_back(VirtualKey(4, 3, 1, 1, Qt::Key_V, "v", "V"));
++    keys.push_back(VirtualKey(5, 3, 1, 1, Qt::Key_B, "b", "B"));
++    keys.push_back(VirtualKey(6, 3, 1, 1, Qt::Key_N, "n", "N"));
++    keys.push_back(VirtualKey(7, 3, 1, 1, Qt::Key_M, "m", "M"));
++    keys.push_back(VirtualKey(8, 3, 1, 1, Qt::Key_Apostrophe, "'", "\""));
++    keys.push_back(VirtualKey(9, 3, 1, 1, Qt::Key_Period, ".", ","));
++    keys.push_back(VirtualKey(10, 3, 1, 1, Qt::Key_Question, "?", "!"));
++
++    keys.push_back(VirtualKey(0, 4, 1, 1, Qt::Key_Colon, ":", ";"));
++    keys.push_back(VirtualKey(1, 4, 1, 1, Qt::Key_Slash, "/", "\\"));
++    keys.push_back(VirtualKey(2, 4, 5, 1, Qt::Key_Space, " ", " "));
+     keys.push_back(VirtualKey(7, 4, 1, 1, Qt::Key_Underscore, "_", "="));
+-    keys.push_back(VirtualKey(8, 4, 1, 1, Qt::Key_Left, "", "", "left"));
+-    keys.push_back(VirtualKey(9, 4, 1, 1, Qt::Key_Down, "", "", "down"));
+-    keys.push_back(VirtualKey(10, 4, 1, 1, Qt::Key_Right, "", "", "right"));
++    keys.push_back(VirtualKey(8, 4, 1, 1, Qt::Key_BracketLeft, "[", "("));
++    keys.push_back(VirtualKey(9, 4, 1, 1, Qt::Key_Left, "‹", "‹"));
++    keys.push_back(VirtualKey(10, 4, 1, 1, Qt::Key_Right, "›", "›"));
+ 
+     pLastKey = &keys[keyCloseIndex];
+ 
+@@ -104,68 +100,47 @@ VirtualKeyboard::VirtualKeyboard(QWidget* parent)
+ 
+ int VirtualKeyboard::heightForWidth(int w) const
+ {
+-    return w * 5 / 11;
++    return w * 36 / 100;
+ }
+ 
+ void VirtualKeyboard::paintEvent(QPaintEvent* event)
+ {
+     QPainter p(this);
++    p.setRenderHint(QPainter::Antialiasing, true);
+ 
+-    p.setBrush(QBrush(palette().color(QPalette::Window)));
+-    p.drawRect(rect().adjusted(0, 0, -1, -1));
+-    p.setBrush(Qt::NoBrush);
+-
+-    p.setRenderHint(QPainter::SmoothPixmapTransform, true);
++    p.fillRect(rect(), Qt::white);
++    p.setPen(QPen(Qt::black, 2));
++    p.drawLine(rect().topLeft(), rect().topRight());
+ 
+-    QPen pen1(Qt::SolidLine);
+-    pen1.setWidth(3);
+-    QPen pen2(Qt::SolidLine);
+-    pen2.setWidth(0);
+-
+-    int fontSize = 0;
++    const QPen normalPen(Qt::black, 1.5);
++    const QPen activePen(Qt::black, 2.5);
+ 
+     for (std::vector<VirtualKey>::const_iterator i = keys.begin(); i != keys.end(); ++i)
+     {
+         QRect r(getRectForKey(*i));
+-
+-        if (r.intersects(event->rect()))
+-        {
+-            p.setPen(&*i == pLastKey ? pen1 : pen2);
+-
+-            QString s(isShift ? i->ss : i->sn);
+-
+-            if (!fontSize)
+-            {
+-                fontSize = r.height() * 8 / 10;
+-                QFont f(p.font());
+-                f.setPixelSize(fontSize);
+-                p.setFont(f);
+-            }
+-
+-            if (!i->image.isEmpty())
+-            {
+-                QRect ir(r);  // image rect for aspect ratio
+-
+-                ir.setWidth(ir.width() * 2 / 3);
+-                ir.setHeight(ir.height() * 2 / 3);
+-
+-                QRectF bounds(svgRenderer.boundsOnElement(i->image));
+-                if (bounds.width() / bounds.height() > 1.1)
+-                    ir.setHeight(ir.height() * bounds.height() / bounds.width());
+-                else if (bounds.height() / bounds.width() > 1.1)
+-                    ir.setWidth(ir.width() * bounds.width() / bounds.height());
+-
+-                ir.translate((r.width() + 1 - ir.width()) / 2, (r.height() + 1 - ir.height()) / 2);
+-
+-                svgRenderer.render(&p, i->image, ir);
+-            }
+-            else
+-            {
+-                p.drawText(r, Qt::AlignVCenter | Qt::AlignHCenter, s);
+-            }
+-
+-            p.drawRect(r);
+-        }
++        if (!r.intersects(event->rect()))
++            continue;
++
++        const bool isPrimary = (i->key == Qt::Key_Return);
++        const bool isActiveShift = (i->key == Qt::Key_Shift && (isShift || isCapsLock));
++        const bool isPressed = (&*i == pLastKey);
++        const bool inverted = isPrimary || isActiveShift;
++
++        p.setPen(isPressed ? activePen : normalPen);
++        p.setBrush(inverted ? Qt::black : Qt::white);
++        p.drawRoundedRect(r, 8, 8);
++
++        QString s(isShift ? i->ss : i->sn);
++        if (i->key == Qt::Key_Space)
++            s = QStringLiteral("Space");
++
++        const bool multiChar = s.size() > 1;
++        QFont f(p.font());
++        f.setPixelSize(qMax(14, r.height() * (multiChar ? 34 : 46) / 100));
++        f.setBold(inverted || i->key == Qt::Key_Close || i->key == Qt::Key_Backspace);
++        p.setFont(f);
++        p.setPen(inverted ? Qt::white : Qt::black);
++        p.drawText(r, Qt::AlignCenter, s);
+     }
+ }
+ 
+-- 
+2.34.1
+

@@ -236,11 +236,9 @@ trap restore_ui EXIT INT TERM
 export LD_LIBRARY_PATH="$BASE/qt/lib:$BASE/lib"
 export QT_PLUGIN_PATH="$BASE/plugins"
 export QT_QPA_PLATFORM_PLUGIN_PATH="$BASE/plugins/platforms"
-# logicaldpitarget=108 is what the Kobo build runs with: the app's sizes (src/sizes.h) are mm at 108
-# dpi and Qt multiplies them by the device pixel ratio, which the plugin derives from the screen dpi
-# (300) and the target (108). Without it the ratio is 1 and every fixed size stays ~2.8x too small
-# next to the point sized fonts.
-export QT_QPA_PLATFORM=kindle:debug:logicaldpitarget=108
+# logicaldpitarget=150 gives an exact 2.0x devicePixelRatio on the 300 DPI PW5 (618x824 logical
+# viewport instead of the cramped 444x593 at 108), while manga pages still render at full 1236x1648.
+export QT_QPA_PLATFORM=kindle:debug:logicaldpitarget=150
 export QT_QPA_FONTDIR="$BASE/fonts"
 export SSL_CERT_FILE="$BASE/certs/cacert.pem"
 # Timestamps in every line of umr.log: the interesting part of a run is always the order and the

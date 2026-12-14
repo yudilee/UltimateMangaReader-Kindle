@@ -270,3 +270,33 @@ Catatan: **ikon belum ikut diperkecil** (ukuran mm ada di `src/sizes.h`, tidak b
 terasa besar, satu knob: turunkan `screenDPI` (108 → ~92) yang mengecilkan semua ikon/jarak
 sekaligus, atau kecilkan `mangasourceIconSize`/`menuIconSize`/`wifiIconSize`. Label sumber 7pt juga
 mungkin sekarang terlalu kecil — ubah di `eink.qss` (`QFrame#listViewSources`).
+
+## 18. Sesi 11 (14 Des): tombol Back, frontlight 0..24, keyboard, dialog update, cover
+
+Diperbaiki (patch 0004) dan sudah dibangun (`build/Kindle/UltimateMangaReader`, 13:09):
+
+- **Tombol `‹ Back` putih di atas putih**: `MangaReaderWidget` membawa stylesheet inline
+  `background-color:white` tanpa selector, sehingga Qt menerapkannya ke *semua* anak (termasuk pil
+  hitam tombol). Kedua stylesheet inline dihapus.
+- **Frontlight**: backend kini memakai skala Amazon 0..24 (bukan node 0..2047), jadi tombol +/− punya
+  25 langkah yang terasa; nilai putih diskalakan ke `max_brightness` dan node amber ditulis terbalik
+  (`24 - naturalLight`). Nilai 0 tetap "pertahankan level sistem" pada startup, tapi setelah pengguna
+  menyentuh slider, 0 diizinkan (layar bisa benar-benar gelap).
+- **Setting lama**: nilai frontlight dari build lama (0..2047) akan mentok ke 24 = terang maksimum;
+  `setupFrontLight()` sekarang memperlakukannya sebagai "belum diset" (0) dan menjepit ke rentang
+  perangkat.
+- **Keyboard virtual**: lebih pendek, keycap membulat, `Go`/`⇧` hitam, `Hide`/`⌫`/`‹`/`›`.
+- **Dialog Update Manga Lists**: header bergaris, layout 86% di tengah, `Cancel` outline + `Update`/
+  `Done` pil hitam.
+- **Cover**: `downloadCover()` sekarang `serialize()` setelah berhasil (sebelumnya path cover hanya di
+  memori → hilang saat restart dan cover tidak pernah diunduh), dan `loadInfo()` mengulang unduhan
+  bila file cover hilang; kegagalan dicatat.
+
+**Skala UI**: launcher sekarang memakai `logicaldpitarget=150` (dpr 2.0) alih-alih 108 (dpr 2.78).
+Catatan teknis: 2.78 tidak "membesarkan" tombol — dpr menentukan ukuran *device pixel*: 30 satuan
+logika = 83 px pada 2.78 dan 60 px pada 2.0, jadi widget mengecil ~28% dan viewport logika membesar
+dari 444×593 ke 618×824. Teks (pt) tetap seukuran fisik, karena itu ukuran font juga diturunkan
+(7pt dasar). 2.0 juga bilangan bulat, jadi tidak ada pembulatan fraksional.
+
+**Belum di-deploy**: Kindle ter-unmount saat `deploy-umr.sh` dijalankan
+("`/media/yudi/Kindle` is not mounted"). Jalankan lagi setelah terpasang.
