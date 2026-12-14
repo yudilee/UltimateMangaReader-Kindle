@@ -497,3 +497,20 @@ ke `bin/cache/sources` pada start berikutnya — tanpa perlu menghapus cache.
 
 Deploy ulang 15:13 terverifikasi: `bin/sources/index.yaml` berisi versi baru, header Accept/Referer/UA
 ada di yaml, dan `mangakakalot.lua` memuat logging sitemap.
+
+## 28. Sesi 19 (14 Des): dukungan proxy (patch 0010)
+
+Konfirmasi dari perangkat: sumber Mangakakalot menjawab **"answered with a web page, not a sitemap"**,
+yaitu HTML, bukan sitemap. Dari jaringan yang tidak diblokir URL yang sama mengembalikan XML sitemap
+(11 berkas). Jadi tidak ada yang bisa diperbaiki di sisi sumber: **jaringan memblokir** ketiga sumber
+itu (ketiganya di belakang Cloudflare) dan mengembalikan halaman tantangan/blokir.
+
+Fitur baru: **Settings → Proxy (host:port)** menerima `host:port`, `http://host:port`, dan
+`socks5://host:port`. `NetworkManager::applyProxy()` memasang application proxy (dan menghapusnya
+bila kosong, dengan log apa yang diurai), berlaku untuk semua lalu lintas aplikasi: daftar, bab,
+cover. Dipasang saat start dan langsung saat kolom diubah.
+
+Dengan proxy apa pun (VPS sendiri, aplikasi proxy di PC/HP, atau hotspot yang sudah pakai VPN),
+MangaDex/Comick/Mangakakalot bisa diakses dari Kindle. Tanpa proxy, tiga sumber yang jalan
+(MangaHere, MangaTown, MangaPlus) tetap jadi andalan; MangaBats juga di belakang Cloudflare sehingga
+kemungkinan kena blokir yang sama.

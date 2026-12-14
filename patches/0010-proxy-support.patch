@@ -1,0 +1,256 @@
+From bd653be3f3527898007de9e03a7a46b7aa524cca Mon Sep 17 00:00:00 2001
+From: yudilee <yudi@hartonomotor-group.com>
+Date: Mon, 14 Dec 2026 15:27:16 +0700
+Subject: [PATCH] Add a proxy setting for the sources the network blocks
+
+Mangakakalot, MangaDex and Comick all sit behind Cloudflare and all three answer a block/challenge
+page from this network (the Mangakakalot source now says so), while the same URLs return their
+sitemap/JSON from an unblocked one - nothing in the sources can fix that.
+
+Settings now has 'Proxy (host:port)', accepting host:port, http://host:port and socks5://host:port;
+NetworkManager::applyProxy() sets the application proxy (clearing it for an empty value, and logging
+what it parsed), so every request of the app - lists, chapters, covers - goes through it. It is
+applied at startup and as soon as the field is edited.
+---
+ sources                        |  2 +-
+ src/networkmanager.cpp         | 45 ++++++++++++++++++++++++++++++++++
+ src/networkmanager.h           |  4 +++
+ src/settings.cpp               |  5 +++-
+ src/settings.h                 |  4 +++
+ src/widgets/mainwidget.cpp     |  6 +++++
+ src/widgets/settingsdialog.cpp |  8 ++++++
+ src/widgets/settingsdialog.h   |  2 ++
+ src/widgets/settingsdialog.ui  | 18 ++++++++++++++
+ 9 files changed, 92 insertions(+), 2 deletions(-)
+
+diff --git a/sources b/sources
+index 92f4965..12e7a01 160000
+--- a/sources
++++ b/sources
+@@ -1 +1 @@
+-Subproject commit 92f4965afbdea341a9d2ac4c5b171e895fa0804e
++Subproject commit 12e7a01530207052f0f1950313e5e8912aa7f4c2
+diff --git a/src/networkmanager.cpp b/src/networkmanager.cpp
+index cc5c473..ef1ff38 100644
+--- a/src/networkmanager.cpp
++++ b/src/networkmanager.cpp
+@@ -1,5 +1,7 @@
+ #include "networkmanager.h"
+ 
++#include <QNetworkProxy>
++
+ #include <QtConcurrent>
+ 
+ #include "device.h"
+@@ -78,6 +80,49 @@ bool NetworkManager::isConnectingWifi() const
+     return connectingWifi;
+ }
+ 
++void NetworkManager::applyProxy(const QString &spec)
++{
++    QString value = spec.trimmed();
++    if (value.isEmpty())
++    {
++        QNetworkProxy::setApplicationProxy(QNetworkProxy(QNetworkProxy::NoProxy));
++        return;
++    }
++
++    QNetworkProxy::ProxyType type = QNetworkProxy::HttpProxy;
++    if (value.startsWith(QLatin1String("socks5://")))
++    {
++        type = QNetworkProxy::Socks5Proxy;
++        value = value.mid(QStringLiteral("socks5://").size());
++    }
++    else if (value.startsWith(QLatin1String("http://")))
++    {
++        value = value.mid(QStringLiteral("http://").size());
++    }
++
++    QString host = value;
++    int port = 8080;
++    const int colon = value.lastIndexOf(':');
++    if (colon > 0)
++    {
++        host = value.left(colon);
++        const int parsed = value.mid(colon + 1).toInt();
++        if (parsed > 0)
++            port = parsed;
++    }
++
++    if (host.isEmpty() || port <= 0 || port > 65535)
++    {
++        QNetworkProxy::setApplicationProxy(QNetworkProxy(QNetworkProxy::NoProxy));
++        qDebug() << "Proxy:" << spec << "isn't host:port, ignored";
++        return;
++    }
++
++    QNetworkProxy proxy(type, host, static_cast<quint16>(port));
++    QNetworkProxy::setApplicationProxy(proxy);
++    qDebug() << "Proxy:" << host << ":" << port << "type" << int(type);
++}
++
+ bool NetworkManager::connectWifi()
+ {
+     if (QNetworkProxy::applicationProxy().type() != QNetworkProxy::NoProxy)
+diff --git a/src/networkmanager.h b/src/networkmanager.h
+index cba07e3..5e9d467 100644
+--- a/src/networkmanager.h
++++ b/src/networkmanager.h
+@@ -145,6 +145,10 @@ private:
+     std::atomic<bool> wifiEnabled;
+ 
+     bool connectWifi();
++
++public:
++    // "host:port", "http://host:port" or "socks5://host:port"; empty turns the proxy off.
++    static void applyProxy(const QString &spec);
+     QString fixUrl(const QString &url) const;
+     void releaseFileDownload(const QString &localPath);
+ };
+diff --git a/src/settings.cpp b/src/settings.cpp
+index 1ed4fc7..d5a9226 100644
+--- a/src/settings.cpp
++++ b/src/settings.cpp
+@@ -17,6 +17,7 @@ void Settings::resetToDefaults()
+     comflightValue = 0;
+     flashCadence = 4;
+     pageGamma = 0;
++    proxy.clear();
+     readerFooter = false;
+     hideErrorMessages = false;
+     tabAdvance = Right;
+@@ -84,7 +85,7 @@ QDataStream &operator<<(QDataStream &str, const Settings &m)
+     str << m.lightValue << m.comflightValue << m.hideErrorMessages << m.tabAdvance << m.swipeAdvance
+         << m.buttonAdvance << m.mangaOrder << m.doublePageMode << m.trimPages << m.manhwaMode
+         << m.enabledMangaSources << m.ditheringMode << m.standbyWhenIdle << m.sourcesRepository
+-        << m.flashCadence << m.pageGamma << m.readerFooter;
++        << m.flashCadence << m.pageGamma << m.readerFooter << m.proxy;
+ 
+     return str;
+ }
+@@ -105,6 +106,8 @@ QDataStream &operator>>(QDataStream &str, Settings &m)
+         str >> m.pageGamma;
+     if (!str.atEnd())
+         str >> m.readerFooter;
++    if (!str.atEnd())
++        str >> m.proxy;
+ 
+     return str;
+ }
+diff --git a/src/settings.h b/src/settings.h
+index 3d5709f..99280eb 100644
+--- a/src/settings.h
++++ b/src/settings.h
+@@ -50,6 +50,10 @@ public:
+     // the one to use
+     QString sourcesRepositoryUrl() const;
+ 
++    // "host:port", optionally with http:// or socks5://: some ISPs block the sources (indonesian ones
++    // block MangaDex and the aggregators), and then a proxy is the only way through
++    QString proxy;
++
+ private:
+     QTimer timer;
+ };
+diff --git a/src/widgets/mainwidget.cpp b/src/widgets/mainwidget.cpp
+index e7e442a..017f889 100644
+--- a/src/widgets/mainwidget.cpp
++++ b/src/widgets/mainwidget.cpp
+@@ -280,6 +280,9 @@ MainWidget::MainWidget(QWidget *parent)
+     QObject::connect(settingsDialog, &SettingsDialog::readerOptionsChanged, this,
+                      [this]() { ui->mangaReaderWidget->applyReaderOptions(); });
+ 
++    QObject::connect(settingsDialog, &SettingsDialog::proxyChanged, this,
++                     [this]() { NetworkManager::applyProxy(core->settings.proxy); });
++
+     // after the settings dialog is gone
+     QObject::connect(settingsDialog, &SettingsDialog::sourcesRepositoryEditRequested, this,
+                      &MainWidget::editSourcesRepository, Qt::QueuedConnection);
+@@ -292,6 +295,9 @@ MainWidget::MainWidget(QWidget *parent)
+     // ghosting cadence from the settings (every 2, 4, 8 or 16 page sized refreshes a flashing pass)
+     Device::get().setFlashCadence(core->settings.flashCadence);
+ 
++    // a proxy for the sources that the network blocks (see Settings)
++    NetworkManager::applyProxy(core->settings.proxy);
++
+     // The Mihon convention: open on the Library when there is something in it, Browse otherwise.
+     // This has to run after ui->favoritesWidget->setFavoritesManager() above: showFavoritesList()
+     // reads the favorites through that pointer, and adjustUI() runs before it is set.
+diff --git a/src/widgets/settingsdialog.cpp b/src/widgets/settingsdialog.cpp
+index 114cd5f..e43a30f 100644
+--- a/src/widgets/settingsdialog.cpp
++++ b/src/widgets/settingsdialog.cpp
+@@ -21,6 +21,8 @@ SettingsDialog::SettingsDialog(Settings *settings, SourceRegistry *sources, QWid
+     for (auto item : this->findChildren<QCheckBox *>())
+         QObject::connect(item, &QCheckBox::clicked, this, &SettingsDialog::updateSettings);
+ 
++    QObject::connect(ui->lineEditProxy, &QLineEdit::editingFinished, this, &SettingsDialog::updateSettings);
++
+     // a source is enabled or disabled right away
+     auto sourceList = new SourceCheckList(new SourceListModel(sources, SourceListModel::EnableSources, this),
+                                           ui->frameMangaSources);
+@@ -92,6 +94,7 @@ void SettingsDialog::resetUI()
+     ui->horizontalSliderGamma->setValue(qBound(-10, settings->pageGamma, 10));
+     ui->labelGammaValue->setText(gammaText(ui->horizontalSliderGamma->value()));
+     ui->checkBoxReaderFooter->setChecked(settings->readerFooter);
++    ui->lineEditProxy->setText(settings->proxy);
+ 
+     // a url has no spaces where it could wrap
+     auto repository = settings->sourcesRepositoryUrl().replace("/", "/\u200B");
+@@ -133,6 +136,11 @@ void SettingsDialog::updateSettings()
+     settings->swipeAdvance = static_cast<AdvancePageGestureDirection>(ui->comboBoxSwipe->currentIndex());
+     settings->buttonAdvance = static_cast<AdvancePageHWButton>(ui->comboBoxHWButton->currentIndex());
+ 
++    const QString oldProxy = settings->proxy;
++    settings->proxy = ui->lineEditProxy->text().trimmed();
++    if (oldProxy != settings->proxy)
++        emit proxyChanged();
++
+     settings->pageGamma = qBound(-10, ui->horizontalSliderGamma->value(), 10);
+     settings->readerFooter = ui->checkBoxReaderFooter->isChecked();
+ 
+diff --git a/src/widgets/settingsdialog.h b/src/widgets/settingsdialog.h
+index 3ea9fbd..ee783ea 100644
+--- a/src/widgets/settingsdialog.h
++++ b/src/widgets/settingsdialog.h
+@@ -30,6 +30,8 @@ signals:
+     void ditheringMethodChanged();
+     void flashCadenceChanged();
+     void readerOptionsChanged();
++    // the proxy edited: NetworkManager::applyProxy() applies it
++    void proxyChanged();
+     // the dialog closed for it
+     void sourcesRepositoryEditRequested();
+ 
+diff --git a/src/widgets/settingsdialog.ui b/src/widgets/settingsdialog.ui
+index 090e2ad..4c29397 100644
+--- a/src/widgets/settingsdialog.ui
++++ b/src/widgets/settingsdialog.ui
+@@ -550,6 +550,24 @@ very long pages (requires clear cache)</string>
+          </item>
+         </layout>
+        </item>
++       <item>
++        <layout class="QHBoxLayout" name="horizontalLayoutProxy">
++         <item>
++          <widget class="QLabel" name="labelProxy">
++           <property name="text">
++            <string>Proxy (host:port):</string>
++           </property>
++          </widget>
++         </item>
++         <item>
++          <widget class="QLineEdit" name="lineEditProxy">
++           <property name="placeholderText">
++            <string>none</string>
++           </property>
++          </widget>
++         </item>
++        </layout>
++       </item>
+        <item>
+         <widget class="QLabel" name="labelSourcesRepository">
+          <property name="wordWrap">
+-- 
+2.34.1
+
