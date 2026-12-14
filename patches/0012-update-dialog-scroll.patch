@@ -1,0 +1,64 @@
+From 614e6b1b3f1a84a02a784ca84603a4d8976dab90 Mon Sep 17 00:00:00 2001
+From: yudilee <yudi@hartonomotor-group.com>
+Date: Mon, 14 Dec 2026 20:24:42 +0700
+Subject: [PATCH] Keep the update dialog usable with many sources
+
+With the sources added here the checkbox list is taller than the device screen, so the Update button
+was below it and could not be tapped. The list now lives in a scroll area and the dialog is capped to
+86% of the screen height, so the buttons always stay on screen.
+---
+ sources                                |  2 +-
+ src/widgets/updatemangalistsdialog.cpp | 17 +++++++++++++++--
+ 2 files changed, 16 insertions(+), 3 deletions(-)
+
+diff --git a/sources b/sources
+index b772069..8b2c13c 160000
+--- a/sources
++++ b/sources
+@@ -1 +1 @@
+-Subproject commit b772069d85d6f401016e02a05b00a4a094ae0b36
++Subproject commit 8b2c13cba01dc9482b32d5bbcc6737d91174c92f
+diff --git a/src/widgets/updatemangalistsdialog.cpp b/src/widgets/updatemangalistsdialog.cpp
+index 28de143..e04b5a5 100644
+--- a/src/widgets/updatemangalistsdialog.cpp
++++ b/src/widgets/updatemangalistsdialog.cpp
+@@ -1,5 +1,7 @@
+ #include "updatemangalistsdialog.h"
+ 
++#include <QScrollArea>
++
+ #include "sourcechecklist.h"
+ #include "ui_updatemangalistsdialog.h"
+ 
+@@ -26,7 +28,16 @@ UpdateMangaListsDialog::UpdateMangaListsDialog(SourceRegistry *sources, QWidget
+ 
+     auto sourceList = new SourceCheckList(this->sources, ui->frameMangaSources);
+     sourceList->layout()->setSpacing(ui->frameMangaSources->layout()->spacing());
+-    ui->frameMangaSources->layout()->addWidget(sourceList);
++
++    // With the sources added here the list is longer than the screen of the device: scroll it, so the
++    // buttons under it (Update/Cancel) stay reachable.
++    auto *scroll = new QScrollArea(ui->frameMangaSources);
++    scroll->setWidget(sourceList);
++    scroll->setWidgetResizable(true);
++    scroll->setFrameShape(QFrame::NoFrame);
++    scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
++    scroll->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
++    ui->frameMangaSources->layout()->addWidget(scroll);
+ }
+ 
+ UpdateMangaListsDialog::~UpdateMangaListsDialog()
+@@ -41,7 +52,9 @@ void UpdateMangaListsDialog::open()
+     {
+         QRect sg = parentWidget()->geometry();
+         const int w = sg.width() * 86 / 100;
+-        resize(w, sizeHint().height());
++        // never taller than the screen: the list scrolls instead
++        const int h = qMin(sizeHint().height(), sg.height() * 86 / 100);
++        resize(w, h);
+         move(parentWidget()->x() + (sg.width() - width()) / 2,
+              parentWidget()->y() + (sg.height() - height()) / 2);
+     }
+-- 
+2.34.1
+

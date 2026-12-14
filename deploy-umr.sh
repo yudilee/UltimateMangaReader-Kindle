@@ -116,6 +116,11 @@ cp "$ROOT/server-files/run-painttest.sh" "$DEST/bin/run-painttest.sh"
 cp "$ROOT/server-files/run-reader-stopui.sh" "$DEST/bin/run-reader-stopui.sh"
 chmod 755 "$DEST/bin/run-umr.sh" "$DEST/bin/run-reader.sh" "$DEST/bin/run-painttest.sh" "$DEST/bin/run-reader-stopui.sh"
 
+# KUAL shows this next to the extension in its menu
+if [ -f "$ROOT/umr/images/icons/ultimatemangareader.png" ]; then
+    cp "$ROOT/umr/images/icons/ultimatemangareader.png" "$DEST/icon.png"
+fi
+
 cat > "$DEST/menu.json" <<'EOF'
 {
 	"items": [
