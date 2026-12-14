@@ -1,0 +1,274 @@
+From 3ea2857a7f3b640f613c99754b0337d4ff08ef2e Mon Sep 17 00:00:00 2001
+From: yudilee <yudi@hartonomotor-group.com>
+Date: Mon, 14 Dec 2026 14:35:25 +0700
+Subject: [PATCH] Storage management: see the free space, what the cache is
+ made of, and keep a reserve
+
+- The clear-cache dialog is now 'Storage' (Menu -> Storage): free space, total cache, and the split
+  between manga lists, page images and covers/infos, measured in one walk of cache/<source>/<hash>/
+  and refreshed after it draws. It warns when the free space is below the reserve.
+- Downloads stop cleanly at StorageMinFreeMb (25 MB): DownloadFileJob fails with Error::Storage
+  instead of filling the userstore, which would also break the app's own settings/progress writes.
+- A list update refuses to start below 80 MB free (an update rewrites every list).
+- At startup, below 150 MB free the app says so once, pointing at Menu -> Storage.
+---
+ src/downloadfilejob.cpp          | 13 +++++++++++
+ src/mangalistupdater.cpp         | 13 +++++++++++
+ src/utils.cpp                    | 32 ++++++++++++++++++++++++++
+ src/utils.h                      | 18 +++++++++++++++
+ src/widgets/clearcachedialog.cpp | 39 ++++++++++++++++++++++++--------
+ src/widgets/mainwidget.cpp       | 10 ++++++++
+ src/widgets/menudialog.ui        |  2 +-
+ 7 files changed, 117 insertions(+), 10 deletions(-)
+
+diff --git a/src/downloadfilejob.cpp b/src/downloadfilejob.cpp
+index 2a2f17f..10bbae9 100644
+--- a/src/downloadfilejob.cpp
++++ b/src/downloadfilejob.cpp
+@@ -1,5 +1,7 @@
+ #include "downloadfilejob.h"
+ 
++#include "utils.h"
++
+ DownloadFileJob::DownloadFileJob(QNetworkAccessManager *networkManager, const DownloadRequest &request,
+                                  const QString &localFilePath)
+     : DownloadJobBase(networkManager, request), filepath(localFilePath), partFile()
+@@ -26,6 +28,17 @@ void DownloadFileJob::startAttempt()
+         return;
+     }
+ 
++    // The userstore is small: filling it up would break the app's own writes (settings, progress,
++    // infos) as well, so every download stops once the reserve is used up.
++    const qint64 freeMb = getFreeSpace();
++    if (freeMb < StorageMinFreeMb)
++    {
++        finishFailed({Error::Storage,
++                      QStringLiteral("Not enough free space: %1 MB left, %2 MB reserved").arg(freeMb).arg(StorageMinFreeMb),
++                      0});
++        return;
++    }
++
+     QString error = prepareTarget();
+     if (!error.isEmpty())
+     {
+diff --git a/src/mangalistupdater.cpp b/src/mangalistupdater.cpp
+index aa093c2..fc190b3 100644
+--- a/src/mangalistupdater.cpp
++++ b/src/mangalistupdater.cpp
+@@ -1,5 +1,7 @@
+ #include "mangalistupdater.h"
+ 
++#include "utils.h"
++
+ MangaListUpdater::MangaListUpdater(SourceRegistry* sources, MangaListStore* lists, Settings* settings,
+                                    StandbyManager* standbyManager, QObject* parent)
+     : QObject(parent),
+@@ -13,6 +15,17 @@ MangaListUpdater::MangaListUpdater(SourceRegistry* sources, MangaListStore* list
+ 
+ void MangaListUpdater::updateMangaLists(QSharedPointer<UpdateProgressToken> progressToken)
+ {
++    // a full update rewrites every list, which is as large as the lists already are
++    const qint64 freeMb = getFreeSpace();
++    if (freeMb < StorageListsFreeMb)
++    {
++        progressToken->sendError(QStringLiteral("Not enough free space for the lists: %1 MB free, %2 MB needed. "
++                                                "Menu -> Storage frees up space.")
++                                     .arg(freeMb)
++                                     .arg(StorageListsFreeMb));
++        return;
++    }
++
+     // a cancelled update might still be waiting for its last download
+     if (updating)
+     {
+diff --git a/src/utils.cpp b/src/utils.cpp
+index ea83b7b..346718c 100644
+--- a/src/utils.cpp
++++ b/src/utils.cpp
+@@ -72,6 +72,38 @@ bool removeDir(const QString& path, const QString& ignore)
+     return result;
+ }
+ 
++CacheBreakdown getCacheBreakdown()
++{
++    constexpr qint64 mb = 1024 * 1024;
++
++    CacheBreakdown breakdown;
++    const qint64 lists = dirSize(QString(CONF.cacheDir) + "mangalists/");
++
++    qint64 images = 0;
++    qint64 infos = 0;
++    // the cache is <cache>/<source>/<hash of the manga>/{images}
++    const QDir cache(CONF.cacheDir);
++    for (const QFileInfo &sourceDir : cache.entryInfoList(QDir::Dirs | QDir::NoDotAndDotDot))
++    {
++        const QString name = sourceDir.fileName();
++        if (name == QLatin1String("mangalists") || name == QLatin1String("sources"))
++            continue;
++
++        const QDir source(sourceDir.absoluteFilePath());
++        for (const QFileInfo &mangaDir : source.entryInfoList(QDir::Dirs | QDir::NoDotAndDotDot))
++        {
++            const qint64 mangaImages = dirSize(mangaDir.absoluteFilePath() + "/images/");
++            images += mangaImages;
++            infos += qMax<qint64>(0, dirSize(mangaDir.absoluteFilePath() + "/") - mangaImages);
++        }
++    }
++
++    breakdown.listsMb = lists / mb;
++    breakdown.imagesMb = images / mb;
++    breakdown.infosMb = infos / mb;
++    return breakdown;
++}
++
+ qint64 getCacheSize()
+ {
+     qint64 size = dirSize(CONF.cacheDir) / 1024 / 1024;
+diff --git a/src/utils.h b/src/utils.h
+index a2efe35..6672a1d 100644
+--- a/src/utils.h
++++ b/src/utils.h
+@@ -50,6 +50,24 @@ bool removeDir(const QString& path, const QString& ignore = "");
+ qint64 getCacheSize();
+ qint64 getFreeSpace();
+ 
++// The userstore is small (about 6 GB on a PW5) and the cache grows with every page that is read.
++// Downloads stop below StorageMinFreeMb, and below StorageWarnFreeMb the user is told to free space.
++constexpr qint64 StorageMinFreeMb = 25;
++constexpr qint64 StorageWarnFreeMb = 150;
++// a list update writes about as much as the lists already take
++constexpr qint64 StorageListsFreeMb = 80;
++
++// What the cache is made of. Every part can be fetched again: the lists by updating them, a page
++// when it is turned to, a cover when the manga is opened.
++struct CacheBreakdown
++{
++    qint64 listsMb = 0;
++    qint64 imagesMb = 0;
++    qint64 infosMb = 0;
++    qint64 totalMb() const { return listsMb + imagesMb + infosMb; }
++};
++CacheBreakdown getCacheBreakdown();
++
+ unsigned long long getTotalSystemMemory();
+ // The memory that is free or only holds caches the kernel drops when it needs the memory.
+ unsigned long long getFreeSystemMemory();
+diff --git a/src/widgets/clearcachedialog.cpp b/src/widgets/clearcachedialog.cpp
+index b8af4c4..4ec17f0 100644
+--- a/src/widgets/clearcachedialog.cpp
++++ b/src/widgets/clearcachedialog.cpp
+@@ -1,6 +1,9 @@
+ #include "clearcachedialog.h"
+ 
++#include <QTimer>
++
+ #include "ui_clearcachedialog.h"
++#include "utils.h"
+ 
+ ClearCacheDialog::ClearCacheDialog(QWidget* parent) : QDialog(parent), ui(new Ui::ClearCacheDialog)
+ {
+@@ -17,6 +20,8 @@ ClearCacheDialog::~ClearCacheDialog()
+ void ClearCacheDialog::adjustUI()
+ {
+     ui->pushButtonCancel->setFixedHeight(SIZES.buttonSize);
++    // the breakdown is a small table, monospace keeps the numbers in a column on the device font
++    ui->labelCacheSize->setTextFormat(Qt::RichText);
+     ui->pushButtonClear1->setFixedHeight(SIZES.buttonSize);
+     ui->pushButtonClear2->setFixedHeight(SIZES.buttonSize);
+     ui->pushButtonClear3->setFixedHeight(SIZES.buttonSize);
+@@ -29,15 +34,14 @@ void ClearCacheDialog::adjustUI()
+     ui->pushButtonClearInvalidFavs->setProperty("type", "borderless");
+ 
+     ui->labelTitle->setStyleSheet("font-size: 15pt");
++    ui->labelTitle->setText(QStringLiteral("Storage"));
++    setWindowTitle(QStringLiteral("Storage"));
+ }
+ 
+ void ClearCacheDialog::open()
+ {
+-    QString str = QString("Calculating... \n%1 MB of free space remaining.")
+-
+-                      .arg(getFreeSpace());
+-    ui->labelCacheSize->setText(str);
+-
++    // the walk over the cache takes a moment with many mangas: draw first, then measure
++    ui->labelCacheSize->setText(QStringLiteral("Calculating…"));
+     QTimer::singleShot(0, this, &ClearCacheDialog::updateLabel);
+ 
+     QDialog::open();
+@@ -45,10 +49,27 @@ void ClearCacheDialog::open()
+ 
+ void ClearCacheDialog::updateLabel()
+ {
+-    QString str = QString("Downloads take up %1 MB. \n%2 MB of free space remaining.")
+-                      .arg(getCacheSize())
+-                      .arg(getFreeSpace());
+-    ui->labelCacheSize->setText(str);
++    const qint64 free = getFreeSpace();
++    const CacheBreakdown cache = getCacheBreakdown();
++
++    QString html = QStringLiteral("<b>%1 MB free</b><br>Cache: <b>%2 MB</b><br><br>"
++                                  "<table cellspacing='0' cellpadding='1'>"
++                                  "<tr><td>Manga lists</td><td align='right'>&nbsp;&nbsp;%3 MB</td></tr>"
++                                  "<tr><td>Page images</td><td align='right'>&nbsp;&nbsp;%4 MB</td></tr>"
++                                  "<tr><td>Covers &amp; infos</td><td align='right'>&nbsp;&nbsp;%5 MB</td></tr>"
++                                  "</table>")
++                       .arg(free)
++                       .arg(cache.totalMb())
++                       .arg(cache.listsMb)
++                       .arg(cache.imagesMb)
++                       .arg(cache.infosMb);
++
++    if (free < StorageMinFreeMb)
++        html += QStringLiteral("<br><br><b>Almost full: downloads stop below %1 MB.</b>").arg(StorageMinFreeMb);
++    else if (free < StorageWarnFreeMb)
++        html += QStringLiteral("<br><br><b>Below %1 MB free downloads stop.</b>").arg(StorageMinFreeMb);
++
++    ui->labelCacheSize->setText(html);
+ }
+ 
+ void ClearCacheDialog::on_pushButtonCancel_clicked()
+diff --git a/src/widgets/mainwidget.cpp b/src/widgets/mainwidget.cpp
+index 2838144..3bcc3e9 100644
+--- a/src/widgets/mainwidget.cpp
++++ b/src/widgets/mainwidget.cpp
+@@ -2,6 +2,8 @@
+ 
+ #include <QStyle>
+ 
++#include "utils.h"
++
+ #include "device.h"
+ #include "stacktrace.h"
+ 
+@@ -345,6 +347,14 @@ void MainWidget::showEvent(QShowEvent *event)
+     QWidget::showEvent(event);
+     updateDitheringMode();
+ 
++    // Say it once per start instead of letting the cache fill the userstore: downloads stop at
++    // StorageMinFreeMb, so this is the moment to clear something (Menu -> Storage).
++    if (getFreeSpace() < StorageWarnFreeMb)
++        showErrorMessage(QStringLiteral("Storage: %1 MB free. Downloads stop below %2 MB - free up space in "
++                                        "Menu -> Storage.")
++                             .arg(getFreeSpace())
++                             .arg(StorageMinFreeMb));
++
+     QTimer::singleShot(500, this, &MainWidget::onResume);
+ 
+     // UMR_OPEN_FAVORITE=<n> opens the n-th favorite in the reader right away, -1 the favorites list (for
+diff --git a/src/widgets/menudialog.ui b/src/widgets/menudialog.ui
+index 8314f6f..802588c 100644
+--- a/src/widgets/menudialog.ui
++++ b/src/widgets/menudialog.ui
+@@ -140,7 +140,7 @@
+       <enum>Qt::NoFocus</enum>
+      </property>
+      <property name="text">
+-      <string>Clear Downloads</string>
++      <string>Storage</string>
+      </property>
+     </widget>
+    </item>
+-- 
+2.34.1
+

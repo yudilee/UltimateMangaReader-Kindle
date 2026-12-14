@@ -412,3 +412,16 @@ Build 14:29:24, md5 siap; deploy tertunda karena Kindle ter-unmount.
 - **Tombol refresh** (↻) di header manga info: memperbarui chapter + cover.
 - **Footer status** opsional di pembaca (`Ch. x/y · hal x/y · jam · baterai`), menimpa bagian bawah
   halaman dan hanya tampil saat bar tersembunyi; default mati (checkbox di Settings).
+
+## 24. Sesi 17 (14 Des): manajemen penyimpanan (patch 0009)
+
+Build 14:35:13, deploy tertunda (Kindle ter-unmount).
+
+- Menu → **Storage** (dulu "Clear Downloads") sekarang menampilkan: ruang bebas, total cache, dan
+  rinciannya (daftar manga / gambar halaman / cover & info). Dihitung dari satu penelusuran
+  `cache/<sumber>/<hash>/` dan ditampilkan setelah dialog tergambar ("Calculating…").
+- **Cadangan ruang**: unduhan berhenti bersih di bawah 25 MB (`DownloadFileJob` gagal dengan
+  `Error::Storage`, bukan memenuhi userstore sampai setelan/progress tidak bisa ditulis lagi).
+  Update daftar menolak mulai bila ruang < 80 MB (update menulis ulang semua daftar).
+- Saat start, bila ruang < 150 MB aplikasi memberi tahu sekali, dengan petunjuk ke Menu → Storage.
+- Tombol di dialog tetap: bersihkan gambar / info / semua / favorit tak valid.
