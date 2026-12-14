@@ -576,3 +576,22 @@ Pola kerja per sumber: ambil html mentah (manga + chapter) → `mangasources/<id
 memasang/memperbarui `bin/cache/sources`) → uji di perangkat, log per langkah.
 
 Antrean: **komiknesia → mangakatana → (mangafire bila perlu)**, lalu fitur webtoon (§30).
+
+## 32. Sesi 21: hasil recon komiknesia / mangafire / mangakatana
+
+- **komiknesia.web.id**: WordPress `mangastream1.3`. Sitemap `<manga-sitemap.xml>` ada (daftar + cover) ✔.
+  Tapi halaman chapter **tidak memuat gambar**: hanya placeholder (`readerarea.svg`) dan penanda
+  `?/?` — gambar diambil lewat AJAX (`admin-ajax.php` / REST) dengan id chapter yang ada di HTML mentah.
+  Sama seperti komiku.org. Jadi perlu endpoint AJAX-nya dulu.
+- **mangafire.to**: Nuxt/JS, reader lewat `/api/read/...` — paling rapuh.
+- **mangakatana.com**: daftar di `/manga` (filter+berpaginasi), info `/manga/<slug>.<id>`, chapter
+  `/manga/<slug>.<id>/c<num>`, judul chapter ada di HTML ✔. Gambar chapter **tidak** ada di teks
+  halaman (kemungkinan di `<script>var thzq = [...]`), jadi harus dibaca dari HTML mentah — yang
+  memang diterima aplikasi, hanya tidak terlihat oleh alat fetching kita.
+
+Kendala alat: `web_fetch` mengembalikan teks hasil ekstraksi, bukan HTML mentah, sehingga selektor
+untuk situs yang JS-heavy tidak bisa diverifikasi dari sini.
+
+Usulan: tambahkan **"dump url"** kecil di aplikasi (simpan HTML mentah satu URL ke userstore) supaya
+selektor bisa ditulis tepat untuk komiknesia/komiku/mangafire; sementara itu mangakatana bisa
+dikerjakan dengan fallback logging seperti keikomik.
