@@ -89,3 +89,32 @@ Catatan yang masih terbuka: grid pustaka tetap kosong sampai pembaruan daftar ma
 (tidak ada pembaruan otomatis saat daftar kosong); penantian jaringan di launcher masih sampai
 60 detik sebelum aplikasi dijalankan; cache gambar di `/mnt/us/extensions/umr/cache` belum
 dibatasi.
+
+## 10. Pemeriksaan perangkat (14 Des 2026)
+
+Perangkat ter-mount, bundle diperiksa dan diperbarui: aplikasi 14 Des 09:12, plugin 14 Des
+08:40 (build yang belum pernah jalan di perangkat), launcher dengan `logicaldpitarget=108` dan
+penjaga USBnet. Cache (`bin/cache`: sumber terpasang, daftar manga, halaman) dan
+`bin/screensavers` dipertahankan; `deploy-umr.sh` tidak lagi menghapus seluruh bundle. Bundle
+sekarang 102 MB, sisa userstore 941 MB.
+
+Dari `umr.log` (dua kali jalan: 09:52:50-10:32 dan 10:32:59-10:36:10):
+
+- **Penutupan bukan spontan**: `[close] source: close button (or reader closeApp)` muncul tepat
+  setelah satu tap dilepas di (987,1628) — area menu bawah pembaca. Baterai 100%
+  (`bd71827_bat/capacity`), jaringan tersambung, `index.yaml` terunduh. Jadi "aplikasi tertutup
+  sendiri" sudah tidak ada; yang lama (1 detik) memang penjaga baterai.
+- Rasio piksel saat itu **1** (launcher lama tanpa `logicaldpitarget`), sehingga semua ukuran mm
+  108 dpi tampil ~2,8x terlalu kecil. Bundle baru sudah memakai rasio 300/108 = 2,78.
+- `kindle device: "Kindle" hardware: ""`: `/proc/cpuinfo` di perangkat ini tidak punya baris
+  `Hardware`, jadi deteksi Bellatrix lewat cpuinfo gagal (nilai fallback kebetulan benar).
+  Sebaiknya pakai id perangkat dari FBInk (`DEVICE_KINDLE_PW5`), bukan cpuinfo.
+- 6 kegagalan refresh `MXCFB_SEND_UPDATE_MTK: Bad file descriptor` dalam 46 menit, selalu tepat
+  setelah sentuhan, dan pulih pada refresh berikutnya. Perlu diamati di build plugin yang baru;
+  kalau berulang, catat region + waveform di `doManualRefresh()` sebelum menyimpulkan apa pun.
+- `bin/cache/mangalists` kosong: daftar manga belum pernah diunduh — itu sebabnya grid pustaka
+  kosong. Isi lewat dialog *Update* sekali, atau seed dari host dengan harness
+  (`HARNESS_LIST_SAVE=1`).
+- Launcher: `lipc com.lab126.cmd wirelessEnable` gagal setelah `lab126` dihentikan (sudah
+  diduga); `udhcpc` + route manual memulihkan jaringan dalam 13 detik, total dari stop UI ke
+  aplikasi jalan ~30 detik.

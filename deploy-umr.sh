@@ -32,7 +32,15 @@ if [ -d "$ROOT/qpa-kindle/src" ] && [ -d "$HOME/kindle/qpa-kindle/src" ]; then
         echo "deploy: warning: qpa-kindle/src differs from ~/kindle/qpa-kindle/src, update the copy" >&2
 fi
 
-rm -rf "$DEST"
+# Only what this script owns is replaced. bin/cache (the installed sources, the manga lists, the
+# downloaded pages) and bin/screensavers are the app's data: a plain rm -rf of the bundle threw them
+# away on every deploy.
+rm -rf "$DEST/lib" "$DEST/qt" "$DEST/plugins" "$DEST/fonts" "$DEST/certs" "$DEST/sources"
+rm -f "$DEST/config.xml" "$DEST/menu.json"
+mkdir -p "$DEST/bin"
+rm -f "$DEST/bin/UltimateMangaReader" "$DEST/bin/painttest" "$DEST/bin/fjclear" \
+      "$DEST/bin/run-umr.sh" "$DEST/bin/run-reader.sh" "$DEST/bin/run-painttest.sh" \
+      "$DEST/bin/run-reader-keepui.sh"
 mkdir -p "$DEST/bin" "$DEST/lib" "$DEST/plugins/platforms" "$DEST/plugins/imageformats" \
          "$DEST/plugins/tls" "$DEST/plugins/iconengines" "$DEST/sources" "$DEST/fonts" \
          "$DEST/qt/lib" "$DEST/qt/lib/fonts" "$DEST/qt/plugins" "$DEST/certs"
@@ -148,7 +156,9 @@ for f in bin/UltimateMangaReader bin/fjclear bin/painttest bin/run-umr.sh \
     [ -e "$DEST/$f" ] || die "$f did not end up in the bundle"
 done
 [ -n "$(ls -A "$DEST/fonts" 2>/dev/null)" ] || die "no font in $DEST/fonts, the UI would be empty"
-[ -x "$DEST/bin/UltimateMangaReader" ] || die "the app is not executable"
+# The executability of a file on vfat follows the mount's showexec/fmask options, so it cannot be
+# checked from here (the host mount shows 0644, the device's mount runs it).
+[ -s "$DEST/bin/UltimateMangaReader" ] || die "the app is empty"
 
 sync
 echo "app:    $($READELF -h "$DEST/bin/UltimateMangaReader" | sed -n 's/.*Machine: *//p')"
