@@ -379,3 +379,19 @@ Perbaikan:
 Terverifikasi: build 13:54:32, di-deploy (md5 `f693299b`), log perangkat sebelumnya jadi bukti.
 Pelajaran: apa pun yang membaca `core->*` atau manager milik widget harus di akhir konstruktor,
 bukan di `adjustUI()`.
+
+## 22. Sesi 15 (14 Des): cover "No Cover" — validasi + unduhan atomik (patch 0007)
+
+Analisis agen sebelumnya terverifikasi: `DownloadFileJob::startAttempt()` memang berhenti bila file
+tujuan sudah ada (baris 23) dan menulis ke `<path>.part` lalu rename ke `<path>` (baris 45/104), jadi
+`cover.jpg` 0 byte / halaman error HTML dari sesi lama **memblokir** unduhan ulang selamanya. Log
+HTTP (`job->error.httpStatus`, `.message`) juga benar (`struct Error` punya `code`, `message`,
+`httpStatus`).
+
+Tambahan saya: unduhan sekarang ke `cover.jpg.new` dan baru `rename` ke `cover.jpg` setelah
+`loadQImageFast()` menerima hasilnya. Sebelumnya cover lama dihapus lebih dulu, jadi refresh yang
+gagal (ttl kedaluwarsa, 404) meninggalkan manga tanpa cover padahal sebelumnya ada. Dengan cara ini
+cover yang sudah bekerja tidak pernah hilang karena percobaan refresh.
+
+**Belum di-deploy**: Kindle ter-unmount saat giliran deploy; build 14:15:51 siap di kartu begitu
+dipasang.

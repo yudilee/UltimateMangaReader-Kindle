@@ -1,0 +1,147 @@
+From 6ebe7aab9cc576b67df8db51cd5a2011d43855c2 Mon Sep 17 00:00:00 2001
+From: yudilee <yudi@hartonomotor-group.com>
+Date: Mon, 14 Dec 2026 14:15:58 +0700
+Subject: [PATCH] Make covers self-healing: validate what is on disk, never
+ lose a working one
+
+The cover download skipped any existing file (DownloadFileJob bails when the target exists), so a
+0-byte or HTML-error cover.jpg left by an earlier run blocked the manga from ever getting a cover
+again. downloadCover() now validates the file with loadQImageFast(), removes it when it isn't an
+image, and validates the new download before it is used.
+
+The download itself goes to cover.jpg.new and is renamed into place only after the check, so an
+expired ttl or a 404 no longer deletes a cover that already worked. Failures log the url, the HTTP
+status and the error, and MangaInfoWidget says which of the two (missing file, undecodable file)
+left it on 'No Cover'.
+---
+ src/mangarepository.cpp         | 58 ++++++++++++++++++++++++++++-----
+ src/widgets/mangainfowidget.cpp |  5 +++
+ 2 files changed, 55 insertions(+), 8 deletions(-)
+
+diff --git a/src/mangarepository.cpp b/src/mangarepository.cpp
+index d7140ab..49c1bbd 100644
+--- a/src/mangarepository.cpp
++++ b/src/mangarepository.cpp
+@@ -1,5 +1,6 @@
+ #include "mangarepository.h"
+ 
++#include "imageprocessingnative.h"
+ #include "perftimer.h"
+ 
+ MangaRepository::MangaRepository(NetworkManager *networkManager, SourceRegistry *sources, QObject *parent)
+@@ -317,25 +318,45 @@ static QString defaultCoverPath(const MangaInfo &info)
+ Task<> MangaRepository::downloadCover(QSharedPointer<MangaInfo> info, QStringList fallbackUrls, bool updateCover)
+ {
+     if (info->coverUrl.isEmpty())
++    {
++        qDebug() << "Cover skipped (empty coverUrl) for" << info->title << "source:" << info->sourceName;
+         co_return;
++    }
+ 
+     if (info->coverPath.isEmpty())
+         info->coverPath = defaultCoverPath(*info);
+ 
+-    if (!updateCover && QFile::exists(info->coverPath))
+-        co_return;
+-
+-    // covers rarely change, and every opening of a manga updates its info
+-    const qint64 coverMaxAgeDays = 7;
+     QFileInfo coverFile(info->coverPath);
+-    if (coverFile.exists() && coverFile.lastModified().daysTo(QDateTime::currentDateTime()) < coverMaxAgeDays)
+-        co_return;
++    if (coverFile.exists())
++    {
++        // A 0-byte or non-image file (e.g. a saved HTML error page or interrupted transfer) would
++        // otherwise block DownloadFileJob forever because it skips existing files.
++        const bool validExisting = coverFile.size() > 0 && !loadQImageFast(info->coverPath).isNull();
++        if (!validExisting)
++        {
++            qDebug() << "Removing invalid cached cover:" << info->coverPath << "size:" << coverFile.size();
++            QFile::remove(info->coverPath);
++            QFile::remove(info->coverThumbnailPath());
++        }
++        else
++        {
++            if (!updateCover)
++                co_return;
++            // covers rarely change, and every opening of a manga updates its info
++            const qint64 coverMaxAgeDays = 7;
++            if (coverFile.lastModified().daysTo(QDateTime::currentDateTime()) < coverMaxAgeDays)
++                co_return;
++        }
++    }
+ 
+     QStringList urls{info->coverUrl};
+     for (const auto &url : std::as_const(fallbackUrls))
+         if (!url.isEmpty() && !urls.contains(url))
+             urls.append(url);
+ 
++    // Download next to the cover and only move it into place once it is a valid image: a refresh
++    // that fails (expired ttl, 404, an HTML error page) must not throw away a cover that works.
++    const QString newPath = info->coverPath + ".new";
+     for (int i = 0; i < urls.size(); i++)
+     {
+         if (i > 0)
+@@ -345,14 +366,35 @@ Task<> MangaRepository::downloadCover(QSharedPointer<MangaInfo> info, QStringLis
+         // the cdns of some sources answer with 429 for a few seconds while they fetch an image (Comick)
+         request.maxRetries = 4;
+         request.maxRetryDelay = 2000;
+-        if (co_await networkManager->downloadAsFile(request, info->coverPath))
++        QFile::remove(newPath);
++        auto job = networkManager->downloadAsFile(request, newPath);
++        if (co_await job)
+         {
++            if (loadQImageFast(newPath).isNull())
++            {
++                qDebug() << "Cover downloaded but not a valid image:" << urls[i]
++                         << "size:" << QFileInfo(newPath).size();
++                QFile::remove(newPath);
++                continue;
++            }
++            QFile::remove(info->coverPath);
++            if (!QFile::rename(newPath, info->coverPath))
++            {
++                qDebug() << "Cover could not be moved into place:" << info->coverPath;
++                QFile::remove(newPath);
++                continue;
++            }
+             info->serialize();
+             // the favorites make a new thumbnail when they show it (on a worker thread)
+             QFile::remove(info->coverThumbnailPath());
+             info->sendCoverLoaded();
+             co_return;
+         }
++        else
++        {
++            qDebug() << "Cover download attempt failed:" << urls[i] << "http:" << job->error.httpStatus
++                     << "err:" << job->error.message;
++        }
+     }
+     qDebug() << "Cover download failed for" << info->title << "url:" << info->coverUrl;
+ }
+diff --git a/src/widgets/mangainfowidget.cpp b/src/widgets/mangainfowidget.cpp
+index 6f29ca5..13dfe36 100644
+--- a/src/widgets/mangainfowidget.cpp
++++ b/src/widgets/mangainfowidget.cpp
+@@ -119,6 +119,9 @@ void MangaInfoWidget::updateCover()
+ 
+     if (!currentmanga || currentmanga->coverPath.isEmpty() || !QFile::exists(currentmanga->coverPath))
+     {
++        if (currentmanga)
++            qDebug() << "MangaInfo cover missing:" << currentmanga->title << "url:" << currentmanga->coverUrl
++                     << "path:" << currentmanga->coverPath;
+         ui->labelMangaInfoCover->setPixmap(QPixmap());
+         ui->labelMangaInfoCover->setText(QStringLiteral("No Cover"));
+         return;
+@@ -130,6 +133,8 @@ void MangaInfoWidget::updateCover()
+ 
+     if (decoded.isNull() || decoded.width() <= 0 || decoded.height() <= 0)
+     {
++        qDebug() << "MangaInfo cover decode failed:" << currentmanga->coverPath
++                 << "size:" << QFileInfo(currentmanga->coverPath).size();
+         ui->labelMangaInfoCover->setPixmap(QPixmap());
+         ui->labelMangaInfoCover->setText(QStringLiteral("No Cover"));
+         return;
+-- 
+2.34.1
+
