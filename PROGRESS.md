@@ -356,3 +356,26 @@ Dikerjakan dan sudah di-deploy (app md5 `fea0df14`, plugin 13:43, keduanya terve
 - **Pencarian lintas sumber**: diblokir di submodule sumber (hanya comick/common punya `search`).
 - **Blit langsung ke framebuffer**: ditolak — fb PW5 double-buffered, penulisan langsung pernah
   menghasilkan layar hitam (tercatat di `kobofbscreen.cpp`), dan refresh panel (~300 ms) mendominasi.
+
+## 21. Sesi 14 (14 Des): regresi "app tidak bisa dibuka" (SIGSEGV) dan perbaikannya
+
+Gejala: aplikasi langsung mati. Log perangkat: `Received signal 11` lalu `=== reader exited 139`.
+
+Penyebab (dari sesi 13, patch 0006): pemanggilan start-di-tab-Library saya taruh di `adjustUI()`,
+padahal `adjustUI()` dipanggil paling awal di konstruktor `MainWidget` — sebelum
+`ui->favoritesWidget->setFavoritesManager()` (baris 218) dan sebelum dialog dibuat. `setWidgetTab
+(FavoritesTab)` → `showFavoritesList()` → `favoritesManager->loadInfos()` dengan `favoritesManager`
+masih null → segfault. `core` sendiri tidak null (dibuat di init list), jadi kesalahannya urutan
+pemanggilan, bukan pointer `core`.
+
+Perbaikan:
+
+- Kedua baris (cadence + start-di-Library) dipindah ke **akhir konstruktor**, setelah
+  `setFavoritesManager()` dan semua dialog terpasang.
+- `FavoritesWidget::showFavoritesList()` sekarang menolak jalan bila manager belum dipasang
+  (`if (!favoritesManager) return;`) sehingga kesalahan urutan seperti ini tidak lagi mematikan app.
+- `adjustUI()` kembali tidak menyentuh `core` sama sekali.
+
+Terverifikasi: build 13:54:32, di-deploy (md5 `f693299b`), log perangkat sebelumnya jadi bukti.
+Pelajaran: apa pun yang membaca `core->*` atau manager milik widget harus di akhir konstruktor,
+bukan di `adjustUI()`.

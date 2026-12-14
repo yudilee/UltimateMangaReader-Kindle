@@ -1,4 +1,4 @@
-From fc3258f84668f39aa395daa8047dd59dd2f6c7e2 Mon Sep 17 00:00:00 2001
+From e55511a8734e0e37ce5f5cd9fe98c9109e5a513b Mon Sep 17 00:00:00 2001
 From: yudilee <yudi@hartonomotor-group.com>
 Date: Mon, 14 Dec 2026 13:48:41 +0700
 Subject: [PATCH] Never leave the panel dark, Library filter/sort, configurable
@@ -19,17 +19,17 @@ Subject: [PATCH] Never leave the panel dark, Library filter/sort, configurable
 - Start on the Library tab when there are favorites (the Mihon convention), Browse otherwise.
 ---
  src/device.h                    |   3 +
- src/device_kindle.cpp           | 112 +++++++++++++++++++++-----------
+ src/device_kindle.cpp           | 112 +++++++++++++++++++-----------
  src/settings.cpp                |   6 +-
  src/settings.h                  |   2 +
- src/widgets/favoriteswidget.cpp | 111 ++++++++++++++++++++++++++++++-
+ src/widgets/favoriteswidget.cpp | 116 +++++++++++++++++++++++++++++++-
  src/widgets/favoriteswidget.h   |   8 +++
- src/widgets/favoriteswidget.ui  |  51 +++++++++++++++
- src/widgets/mainwidget.cpp      |  10 +++
+ src/widgets/favoriteswidget.ui  |  51 ++++++++++++++
+ src/widgets/mainwidget.cpp      |  12 ++++
  src/widgets/settingsdialog.cpp  |  15 +++++
  src/widgets/settingsdialog.h    |   1 +
  src/widgets/settingsdialog.ui   |  54 +++++++++++++++
- 11 files changed, 330 insertions(+), 43 deletions(-)
+ 11 files changed, 337 insertions(+), 43 deletions(-)
 
 diff --git a/src/device.h b/src/device.h
 index 9e44c2a..d6f1e2c 100644
@@ -240,7 +240,7 @@ index 355bdbd..9dfc8cc 100644
      // by the name of the source, the ones that aren't in it are enabled (see SourceRegistry)
      QMap<QString, bool> enabledMangaSources;
 diff --git a/src/widgets/favoriteswidget.cpp b/src/widgets/favoriteswidget.cpp
-index 548f906..2094774 100644
+index 548f906..139baaf 100644
 --- a/src/widgets/favoriteswidget.cpp
 +++ b/src/widgets/favoriteswidget.cpp
 @@ -22,6 +22,62 @@ enum LibraryRoles
@@ -340,7 +340,19 @@ index 548f906..2094774 100644
  
      ui->labelEmptyTitle->setStyleSheet(QStringLiteral("font-size: 11pt; font-weight: bold;"));
      ui->labelEmptySubtitle->setStyleSheet(QStringLiteral("font-size: 8.5pt;"));
-@@ -339,16 +406,53 @@ int FavoritesWidget::findRow(const QString &key) const
+@@ -234,6 +301,11 @@ void FavoritesWidget::showFavoritesList()
+ {
+     PerfTimer timer("showFavoritesList");
+ 
++    // Not wired yet: MainWidget sets the manager after adjustUI(), and starting on the Library tab
++    // used to reach this through a null pointer and take the whole app down with it.
++    if (!favoritesManager)
++        return;
++
+     // only from the cache, no downloads
+     favoritesManager->loadInfos();
+ 
+@@ -339,16 +411,53 @@ int FavoritesWidget::findRow(const QString &key) const
      return -1;
  }
  
@@ -395,7 +407,7 @@ index 548f906..2094774 100644
          return;
      }
  
-@@ -366,7 +470,8 @@ void FavoritesWidget::updateEmptyAndPagination()
+@@ -366,7 +475,8 @@ void FavoritesWidget::updateEmptyAndPagination()
  
  void FavoritesWidget::on_listViewLibrary_clicked(const QModelIndex &index)
  {
@@ -507,7 +519,7 @@ index d1420fe..b42cff2 100644
      <widget class="QFrame" name="frameEmptyLibrary">
       <property name="sizePolicy">
 diff --git a/src/widgets/mainwidget.cpp b/src/widgets/mainwidget.cpp
-index 29a41eb..6e49216 100644
+index 29a41eb..40a8d66 100644
 --- a/src/widgets/mainwidget.cpp
 +++ b/src/widgets/mainwidget.cpp
 @@ -265,6 +265,9 @@ MainWidget::MainWidget(QWidget *parent)
@@ -520,20 +532,22 @@ index 29a41eb..6e49216 100644
      // after the settings dialog is gone
      QObject::connect(settingsDialog, &SettingsDialog::sourcesRepositoryEditRequested, this,
                       &MainWidget::editSourcesRepository, Qt::QueuedConnection);
-@@ -302,6 +305,13 @@ void MainWidget::adjustUI()
-     QSize screen = Device::get().screenSize();
-     if (screen.isValid())
-         this->resize(screen);
+@@ -273,6 +276,15 @@ MainWidget::MainWidget(QWidget *parent)
+ 
+     QObject::connect(core->suspendManager, &SuspendManager::suspending, this, &MainWidget::onSuspend);
+     QObject::connect(core->suspendManager, &SuspendManager::resuming, this, &MainWidget::onResume);
 +
 +    // ghosting cadence from the settings (every 2, 4, 8 or 16 page sized refreshes a flashing pass)
 +    Device::get().setFlashCadence(core->settings.flashCadence);
 +
 +    // The Mihon convention: open on the Library when there is something in it, Browse otherwise.
++    // This has to run after ui->favoritesWidget->setFavoritesManager() above: showFavoritesList()
++    // reads the favorites through that pointer, and adjustUI() runs before it is set.
 +    if (core->favoritesManager->count() > 0)
 +        setWidgetTab(FavoritesTab);
  }
  
- void MainWidget::updateNavBarState(WidgetTab tab)
+ MainWidget::~MainWidget()
 diff --git a/src/widgets/settingsdialog.cpp b/src/widgets/settingsdialog.cpp
 index af9a8f0..6bf2529 100644
 --- a/src/widgets/settingsdialog.cpp
