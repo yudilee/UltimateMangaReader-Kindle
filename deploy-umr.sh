@@ -146,6 +146,17 @@ cat > "$DEST/config.xml" <<'EOF'
 </extension>
 EOF
 
+# --- Library tile: a scriptlet in documents/ (the same kind kinamp and KindleForge use) that the
+# Kindle shows as a book with our cover and runs when tapped.
+DOCS=$(dirname "$(dirname "$DEST")")/documents
+if [ -d "$DOCS" ] && [ -f "$ROOT/server-files/umr-tile.sh" ]; then
+    cp "$ROOT/server-files/umr-tile.sh" "$DOCS/umr.sh"
+    mkdir -p "$DOCS/umr.sh.sdr"
+    cp "$ROOT/server-files/umr-tile.sdr/icon.jpeg" "$DOCS/umr.sh.sdr/icon.jpeg"
+    chmod 755 "$DOCS/umr.sh"
+    echo "tile:    $DOCS/umr.sh"
+fi
+
 # --- SONAME links: the link editor records e.g. libpng16.so.16, but the sysroot only has
 # libpng16.so.16.59.0. Qt's own libs have the same problem, so rebuild every alias from the
 # SONAME the library itself declares.
