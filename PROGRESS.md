@@ -66,3 +66,26 @@ Port Qt tidak dibuang: tetap menjadi cadangan, dan seluruh pengetahuan FBInk/fra
 - Kirim berkas: kindle-ssh.sh -put <lokal> <tujuan> (memakai stream, karena dropbear tanpa sftp-server).
 - Deploy bundle: ~/dev/kindle-umr/deploy-umr.sh saat userstore ter-mount.
 - Log aplikasi: /mnt/us/extensions/umr/umr.log; log panel: extensions/umr/painttest.log.
+
+## 9. Sesi 3 (14 Desember 2026): perbaikan dari pembacaan kode
+
+Semua butir di bawah sudah diubah dan aplikasi sudah dibangun ulang
+(`umr/build/Kindle/UltimateMangaReader`, 14 Des 09:12). Belum dijalankan di perangkat
+(perangkat tidak terjangkau dari host saat itu).
+
+| Perbaikan | Berkas | Cara memastikan |
+| --- | --- | --- |
+| `else` pada blok `kobo` dirantai menjadi `else:kindle`; build Kobo tidak lagi ikut mengompilasi backend desktop | `umr/UltimateMangaReader.pro` | `qmake ... CONFIG+=kobo` lalu grep SOURCES: hanya `device_kobo.cpp` |
+| Launcher memakai `logicaldpitarget=108` (rasio 300/108 = 2,78, bukan 1) | `server-files/run-umr.sh` | entri *Paint test* mencatat `dpr:` = 2,78 |
+| `powerKey()`/`sleepCoverKey()` mengembalikan kunci Qt (`Qt::Key_PowerDown`, `Qt::Key_PowerOff + 10000`), bukan kode evdev 116/0 | `umr/src/device_kindle.cpp` | log `[close] power key press`/`[close] source: power button timer expired` muncul saat tombol daya ditekan |
+| `fjclear` ikut di-deploy; script berhenti bila userstore tidak ter-mount, membuat `qt/lib/fonts`, dan memeriksa isi bundle | `deploy-umr.sh` | jalankan tanpa Kindle: harus gagal dengan pesan "is not mounted" |
+| Repository di root (`git init`, README, .gitignore) dan plugin di-vendor ke `qpa-kindle/`; perubahan aplikasi menjadi `patches/0001-kindle-paperwhite-5-port.patch` (branch `kindle-port`) | root repo | `git log`, `git status` bersih |
+
+Tambahan untuk menjawab pertanyaan "jalur penutupan mana yang jalan": `MainWidget::closeEvent()`
+mencetak backtrace bila `UMR_DEBUG_CLOSE=1`. Kalau log memuat `[exit] Close event on MainWidget`
+tanpa satu pun baris `[close] source:`, penutupan datang dari Qt/plugin, bukan dari aplikasi.
+
+Catatan yang masih terbuka: grid pustaka tetap kosong sampai pembaruan daftar manga dijalankan
+(tidak ada pembaruan otomatis saat daftar kosong); penantian jaringan di launcher masih sampai
+60 detik sebelum aplikasi dijalankan; cache gambar di `/mnt/us/extensions/umr/cache` belum
+dibatasi.
