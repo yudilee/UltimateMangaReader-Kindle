@@ -1,0 +1,272 @@
+From 10862134de0136861757907a544fc58f67943dbe Mon Sep 17 00:00:00 2001
+From: yudilee <yudi@hartonomotor-group.com>
+Date: Mon, 14 Dec 2026 13:38:29 +0700
+Subject: [PATCH] Decode WebP covers natively, fetch missing Library covers,
+ rework the frontlight
+
+- decodeToQImage() only handled JPEG and PNG and fell back to QImage() for WebP; the Kindle Qt
+  build ships no libqwebp plugin (imageformats is gif/ico/jpeg/svg), so every WebP cover silently
+  came back null. WebP now goes through GreyscaleImage::loadFromWebp(), with a WebPDecodeRGBAInto
+  fallback for images with alpha. libwebp is linked statically, so the bundle needs nothing new.
+- FavoritesManager::queueThumbnail() skipped a favorite whose cover file was missing; it now asks
+  MangaRepository::downloadCover() for it (the Task is a hot coroutine with shared state, so
+  discarding the handle is safe - the same pattern loadInfo() uses for updateInfo()).
+- Frontlight: 0 now turns both LEDs off; the white/amber split follows a 2.2 gamma curve and the
+  warmth is no longer inverted (sun = more amber), and the comfort +/- buttons had their directions
+  swapped, which is fixed too.
+- The reader's sliders seek directly on tap/drag (QStyle::sliderValueFromPosition) instead of
+  stepping by pageStep.
+---
+ src/device_kindle.cpp             | 47 ++++++++++++++++++++-------
+ src/favoritesmanager.cpp          |  6 ++++
+ src/greyscaleimage.cpp            | 22 +++++++++++++
+ src/mangarepository.h             |  2 +-
+ src/widgets/mangareaderwidget.cpp | 54 +++++++++++++++++++++++++++----
+ 5 files changed, 112 insertions(+), 19 deletions(-)
+
+diff --git a/src/device_kindle.cpp b/src/device_kindle.cpp
+index 16a49c3..cc60e60 100644
+--- a/src/device_kindle.cpp
++++ b/src/device_kindle.cpp
+@@ -1,3 +1,4 @@
++#include <cmath>
+ #include <fcntl.h>
+ #include <linux/fb.h>
+ #include <linux/input.h>
+@@ -156,7 +157,7 @@ public:
+         if (white.isEmpty())
+             return;
+         // On first startup with fresh settings (light == 0), keep whatever the system had instead
+-        // of forcing the screen dark. Once the user adjusts the slider, allow sliding down to 0.
++        // of forcing the screen dark. Once the user adjusts either slider, apply exact values (including 0 = off).
+         if (!frontlightInitialized && light <= 0) {
+             frontlightInitialized = true;
+             rememberFrontlight();
+@@ -165,19 +166,41 @@ public:
+         frontlightInitialized = true;
+         rememberFrontlight();
+ 
+-        const int whiteMax = readInt(QFileInfo(white).absolutePath() + "/max_brightness", 2047);
+-        const int scaledWhite = qBound(0, light, 24) * (whiteMax > 0 ? whiteMax : 2047) / 24;
+-        writeText(white, QByteArray::number(scaledWhite));
+-
++        const int level = qBound(0, light, 24);
++        const int warmth = qBound(0, naturalLight, 24);
++        const int whiteMax = qMax(1, readInt(QFileInfo(white).absolutePath() + "/max_brightness", 2047));
+         const QString amber = amberBrightnessNode();
+-        if (!amber.isEmpty()) {
+-            const int amberMax = readInt(QFileInfo(amber).absolutePath() + "/max_brightness", 2047);
+-            // MangaReaderWidget inverts the comfort-light slider (Kobo: 0 = warmest, max = coolest),
+-            // whereas Kindle's amber node is 0 = cool, max = warmest.
+-            const int warmth = 24 - qBound(0, naturalLight, 24);
+-            const int scaledAmber = warmth * (amberMax > 0 ? amberMax : 2047) / 24;
+-            writeText(amber, QByteArray::number(scaledAmber));
++        const int amberMax = amber.isEmpty()
++                                 ? 0
++                                 : qMax(1, readInt(QFileInfo(amber).absolutePath() + "/max_brightness", 2047));
++
++        if (level == 0) {
++            // Kindle behavior: Brightness 0 turns BOTH white and amber LEDs off completely.
++            writeText(white, "0");
++            if (!amber.isEmpty())
++                writeText(amber, "0");
++            return;
+         }
++
++        // Perceptual gamma (~2.2) curve matching Kindle's 1..24 steps so low levels are dim for night reading
++        // and total luminance stays steady while sweeping Warmth from 0 (cool white) to 24 (full amber).
++        const double intensity = std::pow(static_cast<double>(level) / 24.0, 2.2);
++        const double warmRatio = amber.isEmpty() ? 0.0 : static_cast<double>(warmth) / 24.0;
++        const double coolRatio = 1.0 - warmRatio;
++
++        int whiteVal = static_cast<int>(std::lround(intensity * coolRatio * whiteMax));
++        int amberVal = static_cast<int>(std::lround(intensity * warmRatio * amberMax));
++        // Guarantee at least minimal visible illumination when level >= 1
++        if (whiteVal == 0 && amberVal == 0) {
++            if (warmRatio >= 0.5 && !amber.isEmpty())
++                amberVal = 1;
++            else
++                whiteVal = 1;
++        }
++
++        writeText(white, QByteArray::number(qBound(0, whiteVal, whiteMax)));
++        if (!amber.isEmpty())
++            writeText(amber, QByteArray::number(qBound(0, amberVal, amberMax)));
+     }
+ 
+     void frontlightOff() override
+diff --git a/src/favoritesmanager.cpp b/src/favoritesmanager.cpp
+index 9e2bef7..ddfe03c 100644
+--- a/src/favoritesmanager.cpp
++++ b/src/favoritesmanager.cpp
+@@ -484,6 +484,12 @@ void FavoritesManager::queueThumbnail(int i)
+     if (!info)
+         return;
+ 
++    if (!info->coverUrl.isEmpty() && (info->coverPath.isEmpty() || !QFile::exists(info->coverPath)))
++    {
++        repository->downloadCover(info, {}, false);
++        return;
++    }
++
+     ThumbnailRequest request{entries[i].favorite.key(), info->coverPath, info->coverThumbnailPath(),
+                              thumbnailPixelRatio};
+     if (request.thumbnailPath.isEmpty())
+diff --git a/src/greyscaleimage.cpp b/src/greyscaleimage.cpp
+index f8b360b..5e4f680 100644
+--- a/src/greyscaleimage.cpp
++++ b/src/greyscaleimage.cpp
+@@ -239,6 +239,28 @@ QImage decodeToQImage(const QByteArray &data)
+ 
+         return image;
+     }
++    else if (isWebp(data))
++    {
++        // Fast luma-only path for opaque WebP (most manga covers)
++        GreyscaleImage gray;
++        if (gray.loadFromWebp(data))
++            return gray.toQImage();
++
++        // Fallback for WebP with alpha/transparency: decode RGBA via libwebp and convert to grayscale
++        int w = 0, h = 0;
++        const uint8_t *bytes = reinterpret_cast<const uint8_t *>(data.constData());
++        if (!WebPGetInfo(bytes, data.size(), &w, &h) || !decodedSizeAllowed(w, h))
++            return QImage();
++
++        QImage rgba(w, h, QImage::Format_RGBA8888);
++        if (rgba.isNull())
++            return QImage();
++
++        if (!WebPDecodeRGBAInto(bytes, data.size(), rgba.bits(), rgba.sizeInBytes(), rgba.bytesPerLine()))
++            return QImage();
++
++        return rgba.convertToFormat(QImage::Format_Grayscale8);
++    }
+ 
+     return QImage();
+ }
+diff --git a/src/mangarepository.h b/src/mangarepository.h
+index 82e6b14..702ce84 100644
+--- a/src/mangarepository.h
++++ b/src/mangarepository.h
+@@ -43,6 +43,7 @@ public:
+                                          const QString &path) const;
+     QSharedPointer<DownloadFileJob> downloadImage(const QString &sourceName, const ImageLink &image,
+                                                   const QString &path);
++    Task<> downloadCover(QSharedPointer<MangaInfo> info, QStringList fallbackUrls, bool updateCover);
+ 
+ signals:
+     // An update of an info failed (not for cancelled ones), e.g. one in the background.
+@@ -64,7 +65,6 @@ private:
+     // Takes over the details and merges the chapters (removes the downloaded pages of the chapters that are
+     // gone).
+     Result<> merge(QSharedPointer<MangaInfo> info, const MangaDetails &details);
+-    Task<> downloadCover(QSharedPointer<MangaInfo> info, QStringList fallbackUrls, bool updateCover);
+ 
+     void removeChapterPages(QSharedPointer<MangaInfo> info, const QString &chapterUrl);
+     void removePagesOfRemovedChapters(QSharedPointer<MangaInfo> info);
+diff --git a/src/widgets/mangareaderwidget.cpp b/src/widgets/mangareaderwidget.cpp
+index 64dbfb5..6004b73 100644
+--- a/src/widgets/mangareaderwidget.cpp
++++ b/src/widgets/mangareaderwidget.cpp
+@@ -1,5 +1,8 @@
+ #include "mangareaderwidget.h"
+ 
++#include <QMouseEvent>
++#include <QSignalBlocker>
++#include <QStyle>
+ #include <QtConcurrent>
+ 
+ #include "device.h"
+@@ -7,6 +10,40 @@
+ #include "perftimer.h"
+ #include "ui_mangareaderwidget.h"
+ 
++namespace
++{
++// Direct tap-and-drag seek on QSlider tracks (Qt's default steps by pageStep on track tap,
++// which feels clunky on a touchscreen compared to Kindle's direct-seek sliders).
++class SliderTapFilter : public QObject
++{
++public:
++    explicit SliderTapFilter(QObject *parent = nullptr) : QObject(parent) {}
++
++protected:
++    bool eventFilter(QObject *obj, QEvent *event) override
++    {
++        auto *slider = qobject_cast<QSlider *>(obj);
++        if (!slider)
++            return false;
++
++        if (event->type() == QEvent::MouseButtonPress || event->type() == QEvent::MouseMove)
++        {
++            auto *me = static_cast<QMouseEvent *>(event);
++            if (event->type() == QEvent::MouseMove && !(me->buttons() & Qt::LeftButton))
++                return false;
++
++            const int w = qMax(1, slider->width());
++            const int x = qBound(0, static_cast<int>(me->position().x()), w);
++            const int val = QStyle::sliderValueFromPosition(
++                slider->minimum(), slider->maximum(), x, w, slider->invertedAppearance());
++            slider->setValue(val);
++            return true;
++        }
++        return false;
++    }
++};
++}  // namespace
++
+ MangaReaderWidget::MangaReaderWidget(QWidget *parent)
+     : QWidget(parent),
+       ui(new Ui::MangaReaderWidget),
+@@ -36,10 +73,14 @@ MangaReaderWidget::MangaReaderWidget(QWidget *parent)
+             [this]() { ui->horizontalSliderLight->setValue(ui->horizontalSliderLight->value() + 1); });
+     connect(ui->toolButtonLessComfLight, &QToolButton::clicked,
+             [this]()
+-            { ui->horizontalSliderComfLight->setValue(ui->horizontalSliderComfLight->value() + 1); });
++            { ui->horizontalSliderComfLight->setValue(ui->horizontalSliderComfLight->value() - 1); });
+     connect(ui->toolButtonMoreComfLight, &QToolButton::clicked,
+             [this]()
+-            { ui->horizontalSliderComfLight->setValue(ui->horizontalSliderComfLight->value() - 1); });
++            { ui->horizontalSliderComfLight->setValue(ui->horizontalSliderComfLight->value() + 1); });
++
++    auto *tapFilter = new SliderTapFilter(this);
++    ui->horizontalSliderLight->installEventFilter(tapFilter);
++    ui->horizontalSliderComfLight->installEventFilter(tapFilter);
+ 
+     // taps with the mouse
+     if (!Device::get().hasTouchScreen())
+@@ -86,8 +127,6 @@ void MangaReaderWidget::adjustUI()
+ 
+     ui->horizontalSliderComfLight->setFixedHeight(SIZES.frontlightSliderHandleHeight);
+     ui->horizontalSliderLight->setFixedHeight(SIZES.frontlightSliderHandleHeight);
+-
+-    ui->horizontalSliderComfLight->setInvertedAppearance(true);
+ }
+ 
+ bool MangaReaderWidget::event(QEvent *event)
+@@ -380,16 +419,19 @@ void MangaReaderWidget::setSettings(Settings *settings)
+ void MangaReaderWidget::setFrontLightPanelState(int lightmin, int lightmax, int light, int comflightmin,
+                                                 int comflightmax, int comflight)
+ {
++    QSignalBlocker b1(ui->horizontalSliderLight);
++    QSignalBlocker b2(ui->horizontalSliderComfLight);
++
+     ui->horizontalSliderLight->setMinimum(lightmin);
+     ui->horizontalSliderLight->setMaximum(lightmax);
+-    ui->horizontalSliderLight->setPageStep((lightmax - lightmin) / 20);
++    ui->horizontalSliderLight->setPageStep(qMax(1, (lightmax - lightmin) / 12));
+     ui->horizontalSliderLight->setValue(light);
+ 
+     if (comflightmin != comflightmax)
+     {
+         ui->horizontalSliderComfLight->setMinimum(comflightmin);
+         ui->horizontalSliderComfLight->setMaximum(comflightmax);
+-        ui->horizontalSliderComfLight->setPageStep((comflightmax - comflightmin) / 20);
++        ui->horizontalSliderComfLight->setPageStep(qMax(1, (comflightmax - comflightmin) / 12));
+         ui->horizontalSliderComfLight->setValue(comflight);
+     }
+     else
+-- 
+2.34.1
+

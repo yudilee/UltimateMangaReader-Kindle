@@ -300,3 +300,30 @@ dari 444×593 ke 618×824. Teks (pt) tetap seukuran fisik, karena itu ukuran fon
 
 **Belum di-deploy**: Kindle ter-unmount saat `deploy-umr.sh` dijalankan
 ("`/media/yudi/Kindle` is not mounted"). Jalankan lagi setelah terpasang.
+
+## 19. Sesi 12 (14 Des): cover WebP, frontlight, slider (patch 0005)
+
+Terverifikasi:
+
+- **Klaim WebP benar**: prefix Qt Kindle dan bundle hanya punya `plugins/imageformats/{gif,ico,jpeg,svg}`
+  — tidak ada `libqwebp.so`, jadi `QImage(path)` untuk cover WebP selalu null. `decodeToQImage()`
+  sekarang menangani WebP lewat `GreyscaleImage::loadFromWebp()` + fallback `WebPDecodeRGBAInto`.
+  libwebp ternyata **tertaut statis** (`T WebPDecode…` di binari, 30 simbol), jadi tidak ada
+  dependensi baru di bundle.
+- `queueThumbnail()` sekarang memicu unduhan cover yang file-nya hilang. Task di UMR adalah
+  coroutine "hot" dengan state `shared_ptr`, jadi menelantarkan handle-nya aman (pola yang sama
+  dipakai `loadInfo()` untuk `updateInfo()`).
+- Frontlight: 0 = kedua LED mati, kurva gamma 2.2, dan **inversi warmth dihapus** — tombol moon/sun
+  juga ternyata tertukar (`Less` menambah nilai), sekarang benar: sun = lebih hangat.
+- Slider pembaca: tap/drag langsung ke posisi (bukan melompat sebesar pageStep).
+
+**Risiko yang perlu diketahui** (belum diubah, menunggu keputusan):
+
+1. **Brightness 0 = layar gelap total.** Slider ada di bar atas pembaca; di ruangan gelap pengguna
+   tidak bisa melihatnya lagi, dan setelah restart `setupFrontLight` menganggap nilai 0 sebagai
+   "pertahankan level sistem" yang juga 0 → tetap gelap. Saran: batas minimum 1, atau pulihkan
+   level terakhir yang bukan 0 saat start.
+2. Kurva gamma 2.2 membuat level tengah jauh lebih redup daripada kurva bawaan Kindle (level 12 =
+   ~22% PWM). Kalau terasa terlalu gelap, turunkan eksponennya (~1.6) atau pakai linier.
+3. Cover yang hilang memicu satu unduhan per item saat Library tampil; biasanya hanya beberapa
+   favorit, tapi setelah impor besar bisa banyak sekaligus.
