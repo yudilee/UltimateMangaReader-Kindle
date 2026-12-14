@@ -145,3 +145,28 @@ Yang dipasang untuk satu kali jalan berikut (bundle 14 Des 10:06):
 | launcher: rotasi `umr.log` → `umr.log.1`, `--- lab126 before the app: …` | satu log per jalan; apakah UI Amazon hidup lagi sebelum aplikasi diambil alih |
 | `fjclear: pid … clearing …` | memastikan siapa yang menghapus panel |
 | revive jaringan dibatasi ~25 detik, cek route diulang setelah klien DHCP keluar | start tidak lagi tertahan 60 detik |
+
+## 12. Sesi 5 (14 Des, 10:12 berjalan)
+
+Jalan dengan instrumentasi (10:12:03-10:22:57):
+
+- **Frame pertama sekarang langsung**: `[redraw] refresh QRect(0,0 1236x1648) … first frame true`
+  pada 10:12:06,394, 2,3 detik setelah start (main widget 1,28 s + style 0,28 s + show 0,38 s).
+  Tidak perlu tap. Rasio benar: window 1236x1648 native, layar 445x593 logika (dpr 2,78).
+  Catatan: baris `kobofb: initialized … dpr 1` tercetak sebelum Qt menerapkan skala, jadi
+  angka itu menyesatkan; dpr yang sebenarnya ada di baris `kobofb: new window … dpr`.
+- **WiFi tidak pernah naik di jalan ini**: launcher berhenti di `wlan0 carrier 0`, `udhcpc`
+  kena SIGTERM sebelum dapat lease, lalu aplikasi hanya bisa lewat lipc (matia bersama UI) →
+  dialog "Couldn't connect to WiFi", retry dua kali gagal, lalu ditutup.
+- `hist` tap sumber hanya memberi garis bawah: itu seleksi yang berhasil, tetapi daftar manga
+  memang kosong (`bin/cache/mangalists` kosong) — perlu Update manga lists sekali.
+- Setelah keluar, UI Amazon kembali dalam keadaan layar kosong berjam + ikon Kindle; satu tap
+  membangunkan. Kemungkinan besar framework start dalam keadaan screensaver/standby.
+
+Perbaikan yang dipasang (bundle 10:33):
+
+| Perbaikan | Berkas |
+| --- | --- |
+| Radio dihidupkan oleh **aplikasi** (`enableWifi`): start job wifid/wifim/wifis, `ifconfig wlan0 up`, tunggu carrier sampai 20 s, `udhcpc` sampai 3 putaran, lalu route default dari /24. Retry di dialog sekarang benar-benar mengulang seluruh proses | `umr/src/device_kindle.cpp` |
+| Launcher hanya melakukan bagian cepat: start job + interface + tunggu carrier 10 s + satu kali DHCP + route. Panel tidak lagi tertahan 60 detik sebelum aplikasi jalan | `server-files/run-umr.sh` |
+| Log `dpr` dipindah ke pembuatan window (tempat Qt sudah menerapkan skala) | `qpa-kindle/src/*` |

@@ -1,4 +1,4 @@
-From cae1f29915dbc255d501e4510f271def66414eed Mon Sep 17 00:00:00 2001
+From 7e35cd6c8b778e84ee2e0af9bb57b1fd453909a4 Mon Sep 17 00:00:00 2001
 From: yudilee <yudi@hartonomotor-group.com>
 Date: Mon, 14 Dec 2026 09:13:35 +0700
 Subject: [PATCH] Kindle Paperwhite 5 (arm-kindlehf) port
@@ -26,14 +26,14 @@ mainwidget.cpp logs every close() source, MainWidget::closeEvent prints a
 backtrace with UMR_DEBUG_CLOSE=1.
 ---
  UltimateMangaReader.pro    |  11 +-
- src/device_kindle.cpp      | 400 +++++++++++++++++++++++++++++++++++++
+ src/device_kindle.cpp      | 472 +++++++++++++++++++++++++++++++++++++
  src/favoritesmanager.cpp   |   2 +-
  src/main.cpp               |  21 ++
  src/stacktrace.cpp         |  11 +
  src/stacktrace.h           |   4 +
- src/widgets/mainwidget.cpp |  24 ++-
+ src/widgets/mainwidget.cpp |  24 +-
  src/widgets/mainwidget.h   |   1 +
- 8 files changed, 469 insertions(+), 5 deletions(-)
+ 8 files changed, 541 insertions(+), 5 deletions(-)
  create mode 100644 src/device_kindle.cpp
 
 diff --git a/UltimateMangaReader.pro b/UltimateMangaReader.pro
@@ -60,10 +60,10 @@ index de6d44e..77a5f06 100644
      PKGCONFIG += libturbojpeg libpng libwebp
 diff --git a/src/device_kindle.cpp b/src/device_kindle.cpp
 new file mode 100644
-index 0000000..26a23e2
+index 0000000..d0ea85c
 --- /dev/null
 +++ b/src/device_kindle.cpp
-@@ -0,0 +1,400 @@
+@@ -0,0 +1,472 @@
 +#include <fcntl.h>
 +#include <linux/fb.h>
 +#include <linux/input.h>
@@ -142,6 +142,17 @@ index 0000000..26a23e2
 +    if (!p.waitForFinished(timeoutMs))
 +        return false;
 +    return p.exitCode() == 0;
++}
++
++// A shell command with a bounded wait, its stdout trimmed; empty when it timed out. Used for the
++// radio and the DHCP client, which the app has to drive itself while the framework is stopped.
++static QByteArray shell(const QString &command, int timeoutMs = 5000)
++{
++    QProcess p;
++    p.start(QStringLiteral("sh"), {QStringLiteral("-c"), command});
++    if (!p.waitForFinished(timeoutMs))
++        return {};
++    return p.readAllStandardOutput().trimmed();
 +}
 +
 +namespace {
@@ -326,18 +337,59 @@ index 0000000..26a23e2
 +
 +    void enableWifi() override
 +    {
-+        // 5.19 answers to com.lab126.cmd wirelessEnable; wifid is the older spelling
-+        if (!lipcSet(QStringLiteral("com.lab126.cmd"), QStringLiteral("wirelessEnable"), "1"))
-+            lipcSet(QStringLiteral("com.lab126.wifid"), QStringLiteral("enable"), "1");
++        // The Amazon UI is stopped while the reader runs, and the lipc services that could switch the
++        // radio on (com.lab126.cmd, com.lab126.wifid) go down with it: these calls are best effort,
++        // the work is done through the upstart jobs and the DHCP client. Measured: after a stop, the
++        // driver is loaded again by wifid and wpa_supplicant can need half a minute to associate, so
++        // waiting is part of the job - the caller only checks the connection after this returns.
++        lipcSet(QStringLiteral("com.lab126.cmd"), QStringLiteral("wirelessEnable"), "1");
++        lipcSet(QStringLiteral("com.lab126.wifid"), QStringLiteral("enable"), "1");
++        shell(QStringLiteral("for j in wifid wifim wifis; do initctl status $j >/dev/null 2>&1 && "
++                             "start $j >/dev/null 2>&1; done"),
++              4000);
 +
-+        // The radio takes seconds to associate and get a DHCP lease, and the caller checks for
-+        // connectivity immediately after calling this. Without this wait, the first start always
-+        // reports "Connected unsuccessfully" and the app bails out before the UI comes up.
-+        for (int i = 0; i < 40; ++i) {
-+            if (hasDefaultRoute() && testInternetConnection(1))
-+                return;
++        // wait for the interface and the association (the carrier bit appears when wpa is done)
++        QString carrier;
++        for (int i = 0; i < 40; ++i)
++        {
++            shell(QStringLiteral("ifconfig wlan0 up 2>/dev/null"), 1500);
++            carrier = readText(QStringLiteral("/sys/class/net/wlan0/carrier"));
++            if (carrier == QLatin1String("1"))
++                break;
 +            QThread::msleep(500);
 +        }
++        qDebug() << "kindle wifi: carrier" << carrier
++                 << "operstate:" << readText(QStringLiteral("/sys/class/net/wlan0/operstate"))
++                 << "ip:" << ipv4Address(QStringLiteral("wlan0"));
++
++        // The framework's DHCP lease went away with its job, so run a client by hand. udhcpc is the
++        // one that is known to get a lease here (the launcher uses it); dhcpcd is only the fallback,
++        // because a dhcpcd that is still running would just be told "already running" instead of
++        // renewing.
++        for (int attempt = 0; attempt < 3 && ipv4Address(QStringLiteral("wlan0")).isEmpty(); ++attempt)
++        {
++            shell(QStringLiteral("command -v udhcpc >/dev/null 2>&1 && "
++                                 "udhcpc -i wlan0 -q -n -t 9 -T 2 >/dev/null 2>&1 || "
++                                 "dhcpcd -t 8 wlan0 >/dev/null 2>&1"),
++                  22000);
++            qDebug() << "kindle wifi: dhcp attempt" << attempt << "ip:"
++                     << ipv4Address(QStringLiteral("wlan0"));
++        }
++
++        // On this firmware a lease arrives without a default route, which makes the connectivity test
++        // below fail although the link is up: derive the gateway from the /24 and add it.
++        if (!hasDefaultRoute() && addDefaultRoute())
++            qDebug() << "kindle wifi: default route added";
++
++        for (int i = 0; i < 20; ++i)
++        {
++            if (hasDefaultRoute() && !ipv4Address(QStringLiteral("wlan0")).isEmpty() && testInternetConnection(2))
++                return;
++            if (!hasDefaultRoute())
++                addDefaultRoute();
++            QThread::msleep(500);
++        }
++        qWarning() << "kindle wifi: no usable connection";
 +    }
 +
 +    void disableWifi() override
@@ -399,13 +451,33 @@ index 0000000..26a23e2
 +    mutable int savedAmber = -1;
 +    static QString ipv4Of(const QString &iface)
 +    {
-+        const QByteArray out = [] (const QString &cmd) {
-+            QProcess p;
-+            p.start(QStringLiteral("sh"), {QStringLiteral("-c"), cmd});
-+            p.waitForFinished(500);
-+            return p.readAllStandardOutput().trimmed();
-+        }(QStringLiteral("ifconfig %1 2>/dev/null | grep 'inet addr' | head -1").arg(iface));
++        const QByteArray out =
++            shell(QStringLiteral("ifconfig %1 2>/dev/null | grep 'inet addr' | head -1").arg(iface), 1500);
 +        return QString::fromLatin1(out).simplified();
++    }
++
++    // Just the address, e.g. 192.168.1.7 (empty without a lease).
++    static QString ipv4Address(const QString &iface)
++    {
++        static const QRegularExpression rx(QStringLiteral("addr:([0-9.]+)"));
++        const auto match = rx.match(ipv4Of(iface));
++        return match.hasMatch() ? match.captured(1) : QString();
++    }
++
++    // The gateway of the /24 the lease landed in: the lease comes without a default route here.
++    static bool addDefaultRoute()
++    {
++        const QStringList parts = ipv4Address(QStringLiteral("wlan0")).split(QLatin1Char('.'));
++        if (parts.size() != 4)
++            return false;
++        const QString gateway = parts.at(0) + QLatin1Char('.') + parts.at(1) + QLatin1Char('.') + parts.at(2) +
++                                QLatin1String(".1");
++        shell(QStringLiteral("route add default gw %1 wlan0 2>/dev/null || "
++                             "ip route add default via %1 dev wlan0 2>/dev/null")
++                  .arg(gateway),
++              3000);
++        QThread::msleep(300);
++        return hasDefaultRoute();
 +    }
 +
 +    // /proc/net/route: a zero destination means the default gateway. The shell proves the route

@@ -119,7 +119,7 @@ QPlatformWindow *KoboPlatformIntegration::createPlatformWindow(QWindow *window) 
 
     if (debug)
         qDebug() << "kobofb: new window" << window << "type" << window->type() << "geometry" << window->geometry()
-                 << "screen" << window->screen()->geometry();
+                 << "screen" << window->screen()->geometry() << "dpr" << qGuiApp->devicePixelRatio();
 
     return fbWindow;
 }

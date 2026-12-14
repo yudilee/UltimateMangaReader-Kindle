@@ -111,59 +111,39 @@ add_default_route() {
     return 1
 }
 
-# Bring the radio back after the UI job was stopped. Order matters: the upstart job first (it owns
-# the process), then the lipc switch, then the address and the route.
-#
-# The lease arrives without a route (measured), and a DHCP client that exits after the route was
-# added can take it away again - which is how this wait once ran into its 60 s timeout while the
-# route was already there. So: wait for the address, add the route, then check that it survived.
-# The app brings the wifi up itself if this fails, so give up after ~25 s rather than leaving the
-# panel frozen for a minute.
+# Bring the radio back after the UI job was stopped. This is the quick part: start the jobs and the
+# interface, wait a few seconds for the association, take one DHCP lease and add the route. The app
+# finishes the job itself (KindleDevice::enableWifi waits for the carrier and runs the DHCP client on
+# its wifi thread), so the panel is not held hostage for a minute before the app even starts.
 revive_wifi() {
     diag "before revive"
-    echo "--- initctl list (jobs)"
-    initctl list 2>/dev/null | head -40
-    for job in wifid wifim wifis network netman; do
+    for job in wifid wifim wifis; do
         if initctl status $job >/dev/null 2>&1; then
             echo "--- start $job: $(start $job 2>&1)"
         fi
     done
     lipc-set-prop com.lab126.cmd wirelessEnable 1 2>&1
     lipc-set-prop com.lab126.wifid enable 1 2>&1
-    # the framework owns DHCP on this device, so ask the client directly
     ifconfig wlan0 up 2>&1
-    if command -v dhcpcd > /dev/null 2>&1; then
-        echo "--- dhcpcd wlan0: $(dhcpcd -t 10 wlan0 2>&1 | head -2)"
-    elif command -v udhcpc > /dev/null 2>&1; then
-        echo "--- udhcpc: $(udhcpc -i wlan0 -q -n -t 5 2>&1 | head -2)"
-    else
-        echo "--- no dhcp client found (dhcpcd/udhcpc)"
-    fi
 
-    i=0
-    while [ $i -lt 15 ]; do
-        ifconfig wlan0 2>/dev/null | grep -q 'inet addr' && break
-        i=$((i + 1))
-        sleep 1
-    done
-    echo "--- wlan0 address after ${i}s: $(ifconfig wlan0 2>/dev/null | sed -n 's/.*inet addr:\([0-9.]*\).*/\1/p' | head -1)"
-
-    add_default_route
     i=0
     while [ $i -lt 10 ]; do
-        if has_default_route; then
-            echo "--- default route is there after ${i}s"
-            diag "after revive"
-            return 0
-        fi
+        [ "$(cat /sys/class/net/wlan0/carrier 2>/dev/null)" = "1" ] && break
         i=$((i + 1))
         sleep 1
-        [ $i -eq 5 ] && add_default_route
     done
-    add_default_route && has_default_route && diag "after revive" && return 0
-    echo "--- no default route, starting the app anyway (it brings the wifi up itself)"
-    diag "after revive (failed)"
-    return 1
+    echo "--- wlan0 carrier after ${i}s: $(cat /sys/class/net/wlan0/carrier 2>/dev/null)"
+
+    if [ -z "$(ifconfig wlan0 2>/dev/null | sed -n 's/.*inet addr:\([0-9.]*\).*/\1/p' | head -1)" ]; then
+        if command -v udhcpc > /dev/null 2>&1; then
+            echo "--- udhcpc: $(udhcpc -i wlan0 -q -n -t 4 -T 2 2>&1 | head -2)"
+        elif command -v dhcpcd > /dev/null 2>&1; then
+            echo "--- dhcpcd: $(dhcpcd -t 6 wlan0 2>&1 | head -2)"
+        fi
+    fi
+    add_default_route || true
+    diag "after revive"
+    return 0
 }
 
 trap restore_ui EXIT INT TERM

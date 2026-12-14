@@ -210,9 +210,10 @@ bool KoboFbScreen::initialize()
     }
 
     // The ratio decides whether the app's 108 dpi sizes match its point sized fonts (see the port's
-    // README), so it has to be visible in the log next to the geometry Qt gives the windows.
+    // README). Qt applies the scaling after the platform plugin is initialized, so the ratio is only
+    // final later: the window log of the integration shows it.
     qDebug() << "kobofb: initialized in pid" << ::getpid() << "geometry" << mGeometry << "stride"
-             << mBytesPerLine << "dpr" << qGuiApp->devicePixelRatio() << "logicalDpiTarget" << logicalDpiTarget;
+             << mBytesPerLine << "logicalDpiTarget" << logicalDpiTarget;
 
     return true;
 }
