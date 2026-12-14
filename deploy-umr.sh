@@ -124,8 +124,8 @@ fi
 cat > "$DEST/menu.json" <<'EOF'
 {
 	"items": [
-		{"name": "1. UltimateMangaReader", "priority": 1, "action": "bin/run-reader.sh"},
-		{"name": "2. Reader (framework stopped)", "priority": 2, "action": "bin/run-reader-stopui.sh"},
+		{"name": "1. UltimateMangaReader", "priority": 1, "icon": "icon.png", "action": "bin/run-reader.sh"},
+		{"name": "2. Reader (framework stopped)", "priority": 2, "icon": "icon.png", "action": "bin/run-reader-stopui.sh"},
 		{"name": "3. Paint test (diagnostic)", "priority": 3, "action": "bin/run-painttest.sh"}
 	]
 }
