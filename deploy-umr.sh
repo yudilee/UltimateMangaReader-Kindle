@@ -117,7 +117,10 @@ cp "$ROOT/server-files/run-reader-stopui.sh" "$DEST/bin/run-reader-stopui.sh"
 chmod 755 "$DEST/bin/run-umr.sh" "$DEST/bin/run-reader.sh" "$DEST/bin/run-painttest.sh" "$DEST/bin/run-reader-stopui.sh"
 
 # KUAL shows this next to the extension in its menu
-if [ -f "$ROOT/umr/images/icons/ultimatemangareader.png" ]; then
+# the generated cover, when there is one, is the icon in KUAL too
+if [ -f "$ROOT/assets/umr-cover-600x900.png" ]; then
+    cp "$ROOT/assets/umr-cover-600x900.png" "$DEST/icon.png"
+elif [ -f "$ROOT/umr/images/icons/ultimatemangareader.png" ]; then
     cp "$ROOT/umr/images/icons/ultimatemangareader.png" "$DEST/icon.png"
 fi
 
@@ -153,6 +156,7 @@ if [ -d "$DOCS" ] && [ -f "$ROOT/server-files/umr-tile.sh" ]; then
     cp "$ROOT/server-files/umr-tile.sh" "$DOCS/umr.sh"
     mkdir -p "$DOCS/umr.sh.sdr"
     cp "$ROOT/server-files/umr-tile.sdr/icon.jpeg" "$DOCS/umr.sh.sdr/icon.jpeg"
+    cp "$ROOT/server-files/umr-tile.sdr/icon.png" "$DOCS/umr.sh.sdr/icon.png"
     chmod 755 "$DOCS/umr.sh"
     echo "tile:    $DOCS/umr.sh"
 fi
