@@ -1,0 +1,594 @@
+From 2310d8334d1487cb6f25ac74e01de511bb0bb625 Mon Sep 17 00:00:00 2001
+From: yudilee <yudi@hartonomotor-group.com>
+Date: Mon, 14 Dec 2026 15:32:54 +0700
+Subject: [PATCH] DNS-over-HTTPS: resolve the sources' hosts through https and
+ put them into /etc/hosts
+
+The block that keeps MangaDex, Comick and Mangakakalot failing here is answered in DNS (a block
+page instead of an address), so no proxy is needed if the names are resolved elsewhere: a DoH
+(dns-json) query gets the real addresses and /etc/hosts makes the system resolver use them while the
+TLS connection still carries the real host name (connecting to an ip directly would break the
+certificate).
+
+Settings gains 'Resolve blocked sites (DNS over HTTPS)' and the DoH server (default
+https://cloudflare-dns.com/dns-query; https://dns.google/resolve works too). At startup, and when
+either field changes, the hosts of the enabled sources (their base url plus the image cdn/api domains
+from their header rules) are resolved and written between markers in /etc/hosts, remounting / rw if
+the firmware made it read only; turning it off removes the block. Kindle only - on a desktop it would
+edit the machine the app happens to run on.
+---
+ UltimateMangaReader.pro            |   2 +
+ src/dohresolver.cpp                | 199 +++++++++++++++++++++++++++++
+ src/dohresolver.h                  |  41 ++++++
+ src/mangasources/mangasourcebase.h |   2 +
+ src/networkmanager.cpp             |   9 ++
+ src/networkmanager.h               |   2 +
+ src/settings.cpp                   |   8 +-
+ src/settings.h                     |   7 +-
+ src/widgets/mainwidget.cpp         |  52 ++++++++
+ src/widgets/mainwidget.h           |   3 +
+ src/widgets/settingsdialog.cpp     |  12 ++
+ src/widgets/settingsdialog.h       |   2 +
+ src/widgets/settingsdialog.ui      |  25 ++++
+ 13 files changed, 362 insertions(+), 2 deletions(-)
+ create mode 100644 src/dohresolver.cpp
+ create mode 100644 src/dohresolver.h
+
+diff --git a/UltimateMangaReader.pro b/UltimateMangaReader.pro
+index 77a5f06..ccb5525 100644
+--- a/UltimateMangaReader.pro
++++ b/UltimateMangaReader.pro
+@@ -66,6 +66,7 @@ FORMS += \
+ 
+ 
+ HEADERS += \
++    src/dohresolver.h \
+     src/widgets/aboutdialog.h \
+     src/widgets/batteryicon.h \
+     src/widgets/clearcachedialog.h \
+@@ -96,6 +97,7 @@ HEADERS += \
+ 
+ SOURCES += \
+     src/main.cpp \
++    src/dohresolver.cpp \
+     src/widgets/aboutdialog.cpp \
+     src/widgets/batteryicon.cpp \
+     src/widgets/clearcachedialog.cpp \
+diff --git a/src/dohresolver.cpp b/src/dohresolver.cpp
+new file mode 100644
+index 0000000..4a48ca3
+--- /dev/null
++++ b/src/dohresolver.cpp
+@@ -0,0 +1,199 @@
++#include "dohresolver.h"
++
++#include <QDir>
++#include <QFile>
++#include <QJsonArray>
++#include <QJsonDocument>
++#include <QJsonObject>
++#include <QNetworkAccessManager>
++#include <QNetworkReply>
++#include <QNetworkRequest>
++#include <QProcess>
++#include <QUrlQuery>
++
++namespace
++{
++const char *hostsStart = "# UMR DoH start";
++const char *hostsEnd = "# UMR DoH end";
++const char *hostsPath = "/etc/hosts";
++
++// The lines of /etc/hosts without the block a previous run wrote.
++QStringList hostsWithoutBlock(QStringList lines)
++{
++    QStringList result;
++    bool inBlock = false;
++    for (const QString &line : lines)
++    {
++        if (line.trimmed() == hostsStart)
++        {
++            inBlock = true;
++            continue;
++        }
++        if (line.trimmed() == hostsEnd)
++        {
++            inBlock = false;
++            continue;
++        }
++        if (!inBlock)
++            result.append(line);
++    }
++    return result;
++}
++
++bool writeHostsFile(const QStringList &lines, QString *error)
++{
++    QFile file(QString::fromLatin1(hostsPath));
++    if (!file.open(QIODevice::WriteOnly | QIODevice::Truncate))
++    {
++        // the root of a kindle is mounted read only on some firmware versions (wait for it, a detached
++        // mount would race the open below)
++        QProcess::execute(QStringLiteral("mount"),
++                          {QStringLiteral("-o"), QStringLiteral("remount,rw"), QStringLiteral("/")});
++        QProcess::execute(QStringLiteral("sync"));
++        if (!file.open(QIODevice::WriteOnly | QIODevice::Truncate))
++        {
++            *error = QStringLiteral("can't write %1: %2").arg(QString::fromLatin1(hostsPath), file.errorString());
++            return false;
++        }
++    }
++
++    const QByteArray content = lines.join('\n').toUtf8() + '\n';
++    const bool written = file.write(content) == content.size();
++    file.close();
++    if (!written)
++        *error = QStringLiteral("couldn't write %1").arg(QString::fromLatin1(hostsPath));
++    return written;
++}
++
++QStringList readHosts()
++{
++    QFile file(QString::fromLatin1(hostsPath));
++    if (!file.open(QIODevice::ReadOnly))
++        return {};
++    return QString::fromUtf8(file.readAll()).split('\n');
++}
++}  // namespace
++
++DohResolver::DohResolver(QObject *parent) : QObject(parent), networkManager(new QNetworkAccessManager(this))
++{
++}
++
++void DohResolver::resolve(const QStringList &hosts, const QString &server)
++{
++    if (running)
++        return;
++
++    pending.clear();
++    addresses.clear();
++    failedCount = 0;
++    this->server = server.trimmed();
++
++    // a host once, in the order the sources gave them
++    for (const QString &host : hosts)
++    {
++        const QString value = host.trimmed().toLower();
++        if (!value.isEmpty() && !pending.contains(value))
++            pending.append(value);
++    }
++
++    if (pending.isEmpty() || this->server.isEmpty())
++    {
++        emit finished(0, 0, QStringLiteral("nothing to resolve"));
++        return;
++    }
++
++    running = true;
++    resolveNext();
++}
++
++void DohResolver::resolveNext()
++{
++    if (pending.isEmpty())
++    {
++        running = false;
++
++        QString error;
++        const bool written = writeHosts(&error);
++        const QString message = written ? QStringLiteral("resolved %1 of %2 hosts into /etc/hosts")
++                                              .arg(addresses.size())
++                                              .arg(addresses.size() + failedCount)
++                                        : error;
++        emit finished(addresses.size(), failedCount, message);
++        return;
++    }
++
++    const QString host = pending.takeFirst();
++
++    QUrl url(server);
++    QUrlQuery query;
++    query.addQueryItem(QStringLiteral("name"), host);
++    query.addQueryItem(QStringLiteral("type"), QStringLiteral("A"));
++    url.setQuery(query);
++
++    QNetworkRequest request(url);
++    request.setRawHeader("Accept", "application/dns-json");
++    request.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::NoLessSafeRedirectPolicy);
++    request.setTransferTimeout(6000);
++
++    QNetworkReply *reply = networkManager->get(request);
++    connect(reply, &QNetworkReply::finished, this,
++            [this, reply, host]()
++            {
++                reply->deleteLater();
++
++                const QJsonObject object = QJsonDocument::fromJson(reply->readAll()).object();
++                // the dns-json answer: { "Answer": [ { "type": 1, "data": "1.2.3.4" }, ... ] }
++                QString address;
++                for (const auto &entry : object.value(QStringLiteral("Answer")).toArray())
++                {
++                    const QJsonObject record = entry.toObject();
++                    if (record.value(QStringLiteral("type")).toInt() == 1)
++                    {
++                        const QString data = record.value(QStringLiteral("data")).toString();
++                        if (!data.isEmpty())
++                        {
++                            address = data;
++                            break;
++                        }
++                    }
++                }
++
++                if (address.isEmpty())
++                    failedCount++;
++                else
++                    addresses.insert(host, address);
++
++                resolveNext();
++            });
++}
++
++bool DohResolver::writeHosts(QString *error)
++{
++    if (addresses.isEmpty())
++        return true;
++
++    QStringList lines = hostsWithoutBlock(readHosts());
++    if (lines.isEmpty())
++        error->append(QStringLiteral("couldn't read %1; ").arg(QString::fromLatin1(hostsPath)));
++
++    lines.removeAll(QString());
++    lines.append(QString::fromLatin1(hostsStart));
++    for (auto it = addresses.cbegin(); it != addresses.cend(); ++it)
++        lines.append(it.value() + ' ' + it.key());
++    lines.append(QString::fromLatin1(hostsEnd));
++
++    return writeHostsFile(lines, error);
++}
++
++bool DohResolver::clearHosts()
++{
++    QStringList lines = readHosts();
++    if (lines.isEmpty())
++        return false;
++
++    QString error;
++    const bool written = writeHostsFile(hostsWithoutBlock(lines), &error);
++    if (!written)
++        qDebug() << "DoH:" << error;
++    return written;
++}
+diff --git a/src/dohresolver.h b/src/dohresolver.h
+new file mode 100644
+index 0000000..24200d0
+--- /dev/null
++++ b/src/dohresolver.h
+@@ -0,0 +1,41 @@
++#pragma once
++
++#include <QHash>
++#include <QObject>
++#include <QStringList>
++
++class QNetworkAccessManager;
++
++// Resolves host names through DNS-over-HTTPS and writes them into /etc/hosts.
++//
++// Several networks (the indonesian ISPs do) block the manga sites in their DNS: the name resolves to a
++// block page, so the TLS handshake fails or the request comes back as HTML, and no source can fix that.
++// Asking a DoH server for the addresses gets the real ones; putting them into /etc/hosts makes the
++// system resolver use them, while the TLS connection still carries the real host name (a plain
++// "connect to the ip" would not, and the cdn would answer with the wrong certificate).
++class DohResolver : public QObject
++{
++    Q_OBJECT
++
++public:
++    explicit DohResolver(QObject *parent = nullptr);
++
++    // server: a DoH endpoint that answers the dns-json format, e.g. https://cloudflare-dns.com/dns-query
++    void resolve(const QStringList &hosts, const QString &server);
++    // Drops the entries a resolve() added, e.g. when the user turns it off.
++    static bool clearHosts();
++
++signals:
++    void finished(int resolved, int failed, const QString &message);
++
++private:
++    void resolveNext();
++    bool writeHosts(QString *error);
++
++    QNetworkAccessManager *networkManager;
++    QStringList pending;
++    QHash<QString, QString> addresses;
++    QString server;
++    int failedCount = 0;
++    bool running = false;
++};
+diff --git a/src/mangasources/mangasourcebase.h b/src/mangasources/mangasourcebase.h
+index 09cfc68..663b27d 100644
+--- a/src/mangasources/mangasourcebase.h
++++ b/src/mangasources/mangasourcebase.h
+@@ -84,6 +84,8 @@ public:
+ 
+     // The headers of the source's requests to url (e.g. the Referer an image host wants).
+     HttpHeaders requestHeaders(const QString &url) const;
++    // The domains besides the base url that its requests go to (image cdns, apis), for the DoH resolver.
++    QStringList hostDomains() const { return headerRules.domains(); }
+ 
+ protected:
+     NetworkManager *networkManager;
+diff --git a/src/networkmanager.cpp b/src/networkmanager.cpp
+index ef1ff38..4508608 100644
+--- a/src/networkmanager.cpp
++++ b/src/networkmanager.cpp
+@@ -351,6 +351,15 @@ void HeaderRules::add(const QString &domain, const QByteArray &name, const QByte
+     rules.append({domain.toLower(), {name, value}});
+ }
+ 
++QStringList HeaderRules::domains() const
++{
++    QStringList result;
++    for (const auto &rule : rules)
++        if (!result.contains(rule.domain))
++            result.append(rule.domain);
++    return result;
++}
++
+ HttpHeaders HeaderRules::forUrl(const QString &url) const
+ {
+     HttpHeaders headers;
+diff --git a/src/networkmanager.h b/src/networkmanager.h
+index 5e9d467..cc5edbd 100644
+--- a/src/networkmanager.h
++++ b/src/networkmanager.h
+@@ -52,6 +52,8 @@ public:
+     // For the requests to domain and its subdomains. Later rules for the same header replace earlier ones.
+     void add(const QString &domain, const QByteArray &name, const QByteArray &value);
+     HttpHeaders forUrl(const QString &url) const;
++    // the domains the rules are for (the hosts that may need to be resolved around a block)
++    QStringList domains() const;
+ 
+ private:
+     struct Rule
+diff --git a/src/settings.cpp b/src/settings.cpp
+index d5a9226..2c8d22b 100644
+--- a/src/settings.cpp
++++ b/src/settings.cpp
+@@ -18,6 +18,8 @@ void Settings::resetToDefaults()
+     flashCadence = 4;
+     pageGamma = 0;
+     proxy.clear();
++    dohEnabled = false;
++    dohServer = "https://cloudflare-dns.com/dns-query";
+     readerFooter = false;
+     hideErrorMessages = false;
+     tabAdvance = Right;
+@@ -85,7 +87,7 @@ QDataStream &operator<<(QDataStream &str, const Settings &m)
+     str << m.lightValue << m.comflightValue << m.hideErrorMessages << m.tabAdvance << m.swipeAdvance
+         << m.buttonAdvance << m.mangaOrder << m.doublePageMode << m.trimPages << m.manhwaMode
+         << m.enabledMangaSources << m.ditheringMode << m.standbyWhenIdle << m.sourcesRepository
+-        << m.flashCadence << m.pageGamma << m.readerFooter << m.proxy;
++        << m.flashCadence << m.pageGamma << m.readerFooter << m.proxy << m.dohEnabled << m.dohServer;
+ 
+     return str;
+ }
+@@ -108,6 +110,10 @@ QDataStream &operator>>(QDataStream &str, Settings &m)
+         str >> m.readerFooter;
+     if (!str.atEnd())
+         str >> m.proxy;
++    if (!str.atEnd())
++        str >> m.dohEnabled;
++    if (!str.atEnd())
++        str >> m.dohServer;
+ 
+     return str;
+ }
+diff --git a/src/settings.h b/src/settings.h
+index 99280eb..9feba7b 100644
+--- a/src/settings.h
++++ b/src/settings.h
+@@ -51,9 +51,14 @@ public:
+     QString sourcesRepositoryUrl() const;
+ 
+     // "host:port", optionally with http:// or socks5://: some ISPs block the sources (indonesian ones
+-    // block MangaDex and the aggregators), and then a proxy is the only way through
++    // block MangaDex and the aggregators), and then a proxy is a way through
+     QString proxy;
+ 
++    // resolve the sources' hosts over DNS-over-HTTPS and put them into /etc/hosts, which gets around a
++    // network whose DNS answers a block page (no proxy needed)
++    bool dohEnabled;
++    QString dohServer;
++
+ private:
+     QTimer timer;
+ };
+diff --git a/src/widgets/mainwidget.cpp b/src/widgets/mainwidget.cpp
+index 017f889..b2a8eac 100644
+--- a/src/widgets/mainwidget.cpp
++++ b/src/widgets/mainwidget.cpp
+@@ -283,6 +283,8 @@ MainWidget::MainWidget(QWidget *parent)
+     QObject::connect(settingsDialog, &SettingsDialog::proxyChanged, this,
+                      [this]() { NetworkManager::applyProxy(core->settings.proxy); });
+ 
++    QObject::connect(settingsDialog, &SettingsDialog::dohChanged, this, &MainWidget::applyDoh);
++
+     // after the settings dialog is gone
+     QObject::connect(settingsDialog, &SettingsDialog::sourcesRepositoryEditRequested, this,
+                      &MainWidget::editSourcesRepository, Qt::QueuedConnection);
+@@ -297,6 +299,7 @@ MainWidget::MainWidget(QWidget *parent)
+ 
+     // a proxy for the sources that the network blocks (see Settings)
+     NetworkManager::applyProxy(core->settings.proxy);
++    applyDoh();
+ 
+     // The Mihon convention: open on the Library when there is something in it, Browse otherwise.
+     // This has to run after ui->favoritesWidget->setFavoritesManager() above: showFavoritesList()
+@@ -334,6 +337,55 @@ void MainWidget::adjustUI()
+         this->resize(screen);
+ }
+ 
++void MainWidget::applyDoh()
++{
++    // /etc/hosts belongs to the device: on a desktop it would touch the machine the app happens to run on
++    if (QGuiApplication::platformName() != QLatin1String("kindle"))
++        return;
++
++    if (!core->settings.dohEnabled)
++    {
++        DohResolver::clearHosts();
++        return;
++    }
++
++    // the hosts of the sources (their base urls and the cdns/apis they use) are what the network's DNS
++    // gets wrong: resolving them over https and writing them into /etc/hosts leaves TLS untouched
++    QStringList hosts;
++    for (const auto &name : core->sources->enabledNames())
++    {
++        const auto source = core->sources->source(name);
++        if (!source)
++            continue;
++
++        const QString host = QUrl(source->baseUrl).host();
++        if (!host.isEmpty())
++            hosts.append(host);
++        hosts.append(source->hostDomains());
++    }
++
++    if (hosts.isEmpty())
++        return;
++
++    static DohResolver *resolver = new DohResolver(this);
++    static bool connected = false;
++    if (!connected)
++    {
++        connected = true;
++        QObject::connect(resolver, &DohResolver::finished, this,
++                         [](int resolved, int failed, const QString &message)
++                         {
++                             qDebug() << "DoH:" << message;
++                             if (failed > 0)
++                                 qDebug() << "DoH:" << failed << "hosts could not be resolved";
++                             Q_UNUSED(resolved)
++                         });
++    }
++
++    qDebug() << "DoH: resolving" << hosts.size() << "hosts through" << core->settings.dohServer;
++    resolver->resolve(hosts, core->settings.dohServer);
++}
++
+ void MainWidget::updateNavBarState(WidgetTab tab)
+ {
+     auto setActive = [](QPushButton *btn, bool active)
+diff --git a/src/widgets/mainwidget.h b/src/widgets/mainwidget.h
+index d9e5311..2da720e 100644
+--- a/src/widgets/mainwidget.h
++++ b/src/widgets/mainwidget.h
+@@ -19,6 +19,7 @@
+ #include "settingsdialog.h"
+ #include "sourcerepositorydialog.h"
+ #include "sourceupdatedialog.h"
++#include "dohresolver.h"
+ #include "ultimatemangareadercore.h"
+ #include "updatemangalistsdialog.h"
+ #include "virtualkeyboard.h"
+@@ -75,6 +76,8 @@ private:
+     void setupFrontLight();
+     void adjustUI();
+     void updateNavBarState(WidgetTab tab);
++    // resolves the hosts of the enabled sources over DoH when that is turned on in the settings
++    void applyDoh();
+     void updatePageSize();
+     void disableFrontLight();
+ 
+diff --git a/src/widgets/settingsdialog.cpp b/src/widgets/settingsdialog.cpp
+index e43a30f..8d7e4d9 100644
+--- a/src/widgets/settingsdialog.cpp
++++ b/src/widgets/settingsdialog.cpp
+@@ -22,6 +22,7 @@ SettingsDialog::SettingsDialog(Settings *settings, SourceRegistry *sources, QWid
+         QObject::connect(item, &QCheckBox::clicked, this, &SettingsDialog::updateSettings);
+ 
+     QObject::connect(ui->lineEditProxy, &QLineEdit::editingFinished, this, &SettingsDialog::updateSettings);
++    QObject::connect(ui->lineEditDohServer, &QLineEdit::editingFinished, this, &SettingsDialog::updateSettings);
+ 
+     // a source is enabled or disabled right away
+     auto sourceList = new SourceCheckList(new SourceListModel(sources, SourceListModel::EnableSources, this),
+@@ -95,6 +96,8 @@ void SettingsDialog::resetUI()
+     ui->labelGammaValue->setText(gammaText(ui->horizontalSliderGamma->value()));
+     ui->checkBoxReaderFooter->setChecked(settings->readerFooter);
+     ui->lineEditProxy->setText(settings->proxy);
++    ui->checkBoxDoh->setChecked(settings->dohEnabled);
++    ui->lineEditDohServer->setText(settings->dohServer);
+ 
+     // a url has no spaces where it could wrap
+     auto repository = settings->sourcesRepositoryUrl().replace("/", "/\u200B");
+@@ -136,6 +139,15 @@ void SettingsDialog::updateSettings()
+     settings->swipeAdvance = static_cast<AdvancePageGestureDirection>(ui->comboBoxSwipe->currentIndex());
+     settings->buttonAdvance = static_cast<AdvancePageHWButton>(ui->comboBoxHWButton->currentIndex());
+ 
++    const bool oldDohEnabled = settings->dohEnabled;
++    const QString oldDohServer = settings->dohServer;
++    settings->dohEnabled = ui->checkBoxDoh->isChecked();
++    settings->dohServer = ui->lineEditDohServer->text().trimmed().isEmpty()
++                              ? QStringLiteral("https://cloudflare-dns.com/dns-query")
++                              : ui->lineEditDohServer->text().trimmed();
++    if (oldDohEnabled != settings->dohEnabled || oldDohServer != settings->dohServer)
++        emit dohChanged();
++
+     const QString oldProxy = settings->proxy;
+     settings->proxy = ui->lineEditProxy->text().trimmed();
+     if (oldProxy != settings->proxy)
+diff --git a/src/widgets/settingsdialog.h b/src/widgets/settingsdialog.h
+index ee783ea..a695c2b 100644
+--- a/src/widgets/settingsdialog.h
++++ b/src/widgets/settingsdialog.h
+@@ -32,6 +32,8 @@ signals:
+     void readerOptionsChanged();
+     // the proxy edited: NetworkManager::applyProxy() applies it
+     void proxyChanged();
++    // the DoH checkbox or its server edited: MainWidget resolves the sources' hosts again
++    void dohChanged();
+     // the dialog closed for it
+     void sourcesRepositoryEditRequested();
+ 
+diff --git a/src/widgets/settingsdialog.ui b/src/widgets/settingsdialog.ui
+index 4c29397..e2d56b7 100644
+--- a/src/widgets/settingsdialog.ui
++++ b/src/widgets/settingsdialog.ui
+@@ -568,6 +568,31 @@ very long pages (requires clear cache)</string>
+          </item>
+         </layout>
+        </item>
++       <item>
++        <widget class="QCheckBox" name="checkBoxDoh">
++         <property name="text">
++          <string>Resolve blocked sites (DNS over HTTPS)</string>
++         </property>
++        </widget>
++       </item>
++       <item>
++        <layout class="QHBoxLayout" name="horizontalLayoutDohServer">
++         <item>
++          <widget class="QLabel" name="labelDohServer">
++           <property name="text">
++            <string>DoH server:</string>
++           </property>
++          </widget>
++         </item>
++         <item>
++          <widget class="QLineEdit" name="lineEditDohServer">
++           <property name="placeholderText">
++            <string>https://cloudflare-dns.com/dns-query</string>
++           </property>
++          </widget>
++         </item>
++        </layout>
++       </item>
+        <item>
+         <widget class="QLabel" name="labelSourcesRepository">
+          <property name="wordWrap">
+-- 
+2.34.1
+

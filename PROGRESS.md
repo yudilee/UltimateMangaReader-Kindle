@@ -514,3 +514,24 @@ Dengan proxy apa pun (VPS sendiri, aplikasi proxy di PC/HP, atau hotspot yang su
 MangaDex/Comick/Mangakakalot bisa diakses dari Kindle. Tanpa proxy, tiga sumber yang jalan
 (MangaHere, MangaTown, MangaPlus) tetap jadi andalan; MangaBats juga di belakang Cloudflare sehingga
 kemungkinan kena blokir yang sama.
+
+## 29. Sesi 20 (14 Des): DNS-over-HTTPS (patch 0011)
+
+Blokir yang membuat MangaDex/Comick/Mangakakalot gagal dijawab **di DNS** (halaman blokir, bukan
+alamat), jadi proxy tidak wajib: kalau namanya diresolusi di tempat lain, permintaan bisa lewat.
+
+Implementasi (`src/dohresolver.{h,cpp}`): kueri **DoH format dns-json** (`Accept: application/dns-json`)
+untuk host sumber, lalu menulis hasilnya ke `/etc/hosts` di antara penanda `# UMR DoH start/end`.
+Host yang diresolusi: host dari `baseUrl` tiap sumber yang aktif + domain aturan header-nya (cdn
+gambar/api) lewat `HeaderRules::domains()`/`MangaSourceBase::hostDomains()`. Kalau `/` read-only,
+dicoba `mount -o remount,rw /` lebih dulu. Menulis ke IP langsung tidak dipakai karena TLS akan
+mengirim SNI berupa IP dan sertifikat CDN tidak cocok — karena itu lewat `/etc/hosts`.
+
+Setting baru: **"Resolve blocked sites (DNS over HTTPS)"** + kolom server (default
+`https://cloudflare-dns.com/dns-query`, `https://dns.google/resolve` juga bisa). Dijalankan saat start
+dan saat kolom berubah; mematikannya menghapus blok dari `/etc/hosts`. Hanya aktif di Kindle
+(di desktop tidak menyentuh mesin yang menjalankan aplikasi).
+
+Log: `DoH: resolving N hosts …` lalu `DoH: resolved X of N hosts into /etc/hosts`.
+Batasan: ini menembus blokir **DNS**; kalau ISP memblokir berdasarkan SNI, proxy (patch 0010) yang
+dipakai.
