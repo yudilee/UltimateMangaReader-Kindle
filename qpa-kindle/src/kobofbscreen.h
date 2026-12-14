@@ -67,6 +67,10 @@ private:
     FBInkConfig fbink_cfg;
 
     bool mFirstFrame = true;
+    // Ghosting: page sized partial updates leave the previous page behind, so every few of them get a
+    // flashing GC16 pass, and a drag (A2/DU) is followed by one full flashing pass.
+    int mContentUpdates = 0;
+    bool mClearAfterFast = false;
     bool waitForRefresh;
     bool useHardwareDithering;
     bool useSoftwareDithering;

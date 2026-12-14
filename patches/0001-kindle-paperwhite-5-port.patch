@@ -1,4 +1,4 @@
-From 7e35cd6c8b778e84ee2e0af9bb57b1fd453909a4 Mon Sep 17 00:00:00 2001
+From b5246bf1efb5e61352b38c435f4a08d565604198 Mon Sep 17 00:00:00 2001
 From: yudilee <yudi@hartonomotor-group.com>
 Date: Mon, 14 Dec 2026 09:13:35 +0700
 Subject: [PATCH] Kindle Paperwhite 5 (arm-kindlehf) port
@@ -31,9 +31,10 @@ backtrace with UMR_DEBUG_CLOSE=1.
  src/main.cpp               |  21 ++
  src/stacktrace.cpp         |  11 +
  src/stacktrace.h           |   4 +
+ src/widgets/homewidget.cpp |  17 +-
  src/widgets/mainwidget.cpp |  24 +-
  src/widgets/mainwidget.h   |   1 +
- 8 files changed, 541 insertions(+), 5 deletions(-)
+ 9 files changed, 556 insertions(+), 7 deletions(-)
  create mode 100644 src/device_kindle.cpp
 
 diff --git a/UltimateMangaReader.pro b/UltimateMangaReader.pro
@@ -615,6 +616,42 @@ index cb6b2b0..b68a398 100644
 +// Prints a backtrace of the calling thread to stderr, e.g. to find out what started an action that has many
 +// sources. Not signal safe: call it from ordinary code only.
 +void printBacktrace(const char *reason);
+diff --git a/src/widgets/homewidget.cpp b/src/widgets/homewidget.cpp
+index cb3619e..68a91fc 100644
+--- a/src/widgets/homewidget.cpp
++++ b/src/widgets/homewidget.cpp
+@@ -41,6 +41,7 @@ void HomeWidget::adjustUI()
+ 
+     ui->pushButtonFilter->setProperty("type", "borderless");
+     ui->pushButtonFilterClear->setProperty("type", "borderless");
++    ui->lineEditFilter->setPlaceholderText("Search mangas");
+ 
+     ui->pushButtonFilter->setFixedHeight(SIZES.buttonSize);
+     ui->pushButtonFilterClear->setFixedHeight(SIZES.buttonSize);
+@@ -196,9 +197,21 @@ void HomeWidget::refreshMangaListView()
+     }
+ 
+     if (!filteractive)
+-        model->setStringList(currentList().titles);
++    {
++        // An empty grid looks broken (and tapping a source then seems to do nothing): say what is
++        // missing instead. Tapping the line is a no-op, on_listViewMangas_clicked ignores it.
++        if (currentList().titles.isEmpty())
++            model->setStringList({QStringLiteral("No mangas yet - use the menu: Update Manga Lists")});
++        else
++            model->setStringList(currentList().titles);
++    }
+     else
+-        model->setStringList(filteredMangaTitles);
++    {
++        if (filteredMangaTitles.isEmpty())
++            model->setStringList({QStringLiteral("No manga matches the filter")});
++        else
++            model->setStringList(filteredMangaTitles);
++    }
+ 
+     ui->listViewMangas->verticalScrollBar()->setValue(0);
+ }
 diff --git a/src/widgets/mainwidget.cpp b/src/widgets/mainwidget.cpp
 index 28475e3..2d880b1 100644
 --- a/src/widgets/mainwidget.cpp

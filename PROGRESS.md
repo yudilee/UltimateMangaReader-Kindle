@@ -208,3 +208,24 @@ perangkat (screensaver/suspend). Launcher sekarang bangun secara eksplisit, mema
 Log akan menunjukkan `--- powerd state: … - waking it` dan `--- powerd state after waking: …`.
 Kandidat berikutnya (belum diubah): frontlight lewat `lipc … flIntensity`, dan `suspend()` lewat
 `powerButton 1` alih-alih menulis `/sys/power/state` — dua-duanya agar powerd tetap sinkron.
+
+## 15. Sesi 8 (14 Des): ghosting halaman + petunjuk kosong
+
+Log 10:52-11:04 membuktikan mode framework-hidup berjalan: service (termasuk `statusbar`) dihentikan,
+WiFi tidak disentuh (`wifid: 1`, `wlan0 up carrier 1`, route ada), keluar bersih, dan `powerd state:
+active` saat `wake_ui` (jadi tidak perlu menekan tombol daya).
+
+Daftar manga sudah ada untuk **MangaHere (5,1 MB), MangaTown (2,7 MB), MangaPlus (115 KB)**;
+Mangakakalot/Comick belum, dan **MangaDex gagal**: `Couldn't parse manga list` berulang dengan
+backoff (10:53:45-10:55:45) — kemungkinan API membalas error/rate limit, bukan masalah port.
+Grid kosong untuk sumber tanpa daftar itulah yang membuat "klik sumber tidak terjadi apa-apa".
+
+Perubahan:
+
+- **Ghosting (plugin)**: update seukuran halaman dulu memakai REAGL (untuk teks) → residu abu di
+  bawah gambar. Sekarang: area > 1/8 layar memakai GC16 (grayscale penuh) tanpa flash, dan setiap
+  update ke-4 dari jenis itu memakai GC16 flashing (konvensi e-reader) sehingga bayangan lama
+  dibersihkan berkala. Setelah drag (A2/DU) satu kali flash layar penuh membersihkan sisanya.
+- **UI**: grid kosong menampilkan "No mangas yet - use the menu: Update Manga Lists" (dan "No manga
+  matches the filter" saat filter tidak ketemu), dan kolom pencarian punya placeholder "Search
+  mangas".

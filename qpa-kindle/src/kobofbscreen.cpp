@@ -324,7 +324,14 @@ FBInkState *KoboFbScreen::getFBInkState()
 
 void KoboFbScreen::setFullScreenRefreshMode(WaveForm waveform)
 {
+    // A drag switches the full screen waveform to A2/DU, which leaves a ghost of the previous frame.
+    // When the app switches back to a quality waveform the next update is a full flashing pass that
+    // clears the whole panel again (the app repaints right after a drag ends).
+    const bool wasFast = waveFormFullscreen == WFM_A2 || waveFormFullscreen == WFM_DU;
     this->waveFormFullscreen = toFBInkWaveForm(waveform);
+    const bool isFast = waveFormFullscreen == WFM_A2 || waveFormFullscreen == WFM_DU;
+    if (wasFast && !isFast)
+        mClearAfterFast = true;
 }
 
 void KoboFbScreen::clearScreen(bool waitForCompleted)
@@ -441,6 +448,13 @@ void KoboFbScreen::doManualRefresh(const QRect &region)
         if (r.isEmpty())
             return;
 
+        // The update after a drag covers the whole panel: that is what clears the A2/DU ghost.
+        if (mClearAfterFast)
+        {
+            r = QRect(0, 0, mGeometry.width(), mGeometry.height());
+            mClearAfterFast = false;
+        }
+
         // A region whose width is not a multiple of 4 gets a padded bytesPerLine from QImage, while
         // fbink_print_raw_data() always assumes a tight stride (width * 1 byte). The padding made
         // every row start a few bytes off, which is the diagonal shear the user sees. Copy the
@@ -460,14 +474,37 @@ void KoboFbScreen::doManualRefresh(const QRect &region)
         // Text was doubling up because consecutive partial refreshes never cleared the old pixels.
         // Anything covering most of the panel is repainted with a flashing GC16 pass, and so is the
         // very first frame, which also wipes whatever the Amazon UI left on the panel.
-        const bool bigChange = (w * h) > (mGeometry.width() * mGeometry.height()) / 2;
+        const qint64 area = qint64(w) * h;
+        const qint64 screenArea = qint64(mGeometry.width()) * mGeometry.height();
+        const bool bigChange = area > screenArea / 2;
+        // A page image covers a good part of the panel, and those are the updates that leave the
+        // previous page behind as a faint copy. Two things keep that in check without giving up the
+        // speed of a partial update: page sized updates use full grayscale GC16 instead of REAGL
+        // (which is tuned for text on white and leaves grey residue under images), and every fourth
+        // of them is a flashing pass that clears the panel (the e-reader convention).
+        const bool content = area > screenArea / 8;
+        bool flash = bigChange || firstFrame;
+        if (flash)
+            mContentUpdates = 0;
+        else if (content && ++mContentUpdates >= 4)
+        {
+            flash = true;
+            mContentUpdates = 0;
+        }
+
         FBInkConfig rc = fbink_cfg;
-        if (bigChange || mFirstFrame)
+        if (flash)
         {
             rc.wfm_mode = WFM_GC16;
             rc.is_flashing = true;
-            mFirstFrame = false;
         }
+        else if (content)
+        {
+            rc.wfm_mode = WFM_GC16;
+            rc.is_flashing = false;
+        }
+        mFirstFrame = false;
+
         const int rv = fbink_refresh(mFbFd, r.top(), r.left(), w, h, &rc);
         // A refresh that fails leaves the panel stale until the next one: say which region and
         // waveform it was, and never let a failure go unnoticed.
