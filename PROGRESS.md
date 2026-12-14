@@ -535,3 +535,22 @@ dan saat kolom berubah; mematikannya menghapus blok dari `/etc/hosts`. Hanya akt
 Log: `DoH: resolving N hosts …` lalu `DoH: resolved X of N hosts into /etc/hosts`.
 Batasan: ini menembus blokir **DNS**; kalau ISP memblokir berdasarkan SNI, proxy (patch 0010) yang
 dipakai.
+
+## 30. Rencana: mode webtoon (potong halaman tinggi) — belum dikerjakan
+
+Yang sudah ada: **Manhwa mode** (halaman tinggi dipaskan ke lebar lalu digeser vertikal lewat
+`calcRescaleSize`/`finishPage` + offset di `MangaImageWidget`). Yang diminta (gaya Mihon): potong
+strip menjadi halaman setinggi layar supaya **ganti halaman** bekerja, bukan menggeser.
+
+Rencana (satu pass, ~3 berkas + setelan):
+
+1. `Settings`: `bool splitTallPages` (default mati), serialisasi di akhir operator (pola `if (!str.atEnd())`).
+2. Pipeline (`imageprocessingnative.cpp`, di `finishPage`): bila tinggi hasil > ~1,2× layar dan setelan
+   hidup, potong menjadi N potongan setinggi layar (potongan terakhir boleh lebih pendek). Simpan
+   sebagai beberapa QImage per halaman.
+3. Pembaca: peta `page -> slices`. `updateCurrentIndex` tetap memakai indeks halaman asli (progress,
+   bookmark tidak melompat); penanda halaman menampilkan `(slice/total)`, dan `advancPageClicked`
+   memajukan slice dulu sebelum pindah halaman. `Goto` tetap per halaman.
+4. Dialog Settings: baris "Split tall pages (webtoon)".
+5. Uji di perangkat: chapter webtoon Keikomik (halaman 1 strip panjang) — ganti halaman harus memotong,
+   bukan menggulir; manga biasa tidak berubah (tidak ada halaman lebih tinggi dari layar).
