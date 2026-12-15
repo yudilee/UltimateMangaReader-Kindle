@@ -1,0 +1,35 @@
+From 13bb0c321587a639927727a9631ef0f91ef811dd Mon Sep 17 00:00:00 2001
+From: yudilee <yudi@hartonomotor-group.com>
+Date: Tue, 15 Dec 2026 11:36:54 +0700
+Subject: [PATCH] Resolve blocked sites (DoH) on by default
+
+The indonesian network needs it: with the hosts the network's DNS cannot resolve, even the working
+sources show no covers or pages until it is turned on. It stays a setting and can be turned off.
+---
+ sources          | 2 +-
+ src/settings.cpp | 2 +-
+ 2 files changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/sources b/sources
+index eb480d5..f189d33 160000
+--- a/sources
++++ b/sources
+@@ -1 +1 @@
+-Subproject commit eb480d5144e55ab837c0b80880bdccd459947b20
++Subproject commit f189d33a0615f8681be56f470a92c05717e67da0
+diff --git a/src/settings.cpp b/src/settings.cpp
+index 97a2ac9..9e27ea5 100644
+--- a/src/settings.cpp
++++ b/src/settings.cpp
+@@ -18,7 +18,7 @@ void Settings::resetToDefaults()
+     flashCadence = 4;
+     pageGamma = 0;
+     proxy.clear();
+-    dohEnabled = false;
++    dohEnabled = true;   // the blocked-source workaround, on unless the user turns it off
+     dohServer = "https://cloudflare-dns.com/dns-query";
+     readerFooter = false;
+     hideErrorMessages = false;
+-- 
+2.34.1
+

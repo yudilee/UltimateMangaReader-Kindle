@@ -95,6 +95,7 @@ restore_ui() {
         [ -f "$FB_DUMP" ] && cat "$FB_DUMP" > /dev/fb0 2>/dev/null
         rm -f "$FB_DUMP"
         lipc-set-prop com.lab126.pillow disableEnablePillow enable 2>/dev/null
+        lipc-set-prop com.lab126.powerd preventScreenSaver 0 2>/dev/null
         wake_ui
         exit 0
     fi
@@ -256,6 +257,11 @@ if [ "$FRAMEWORK_UP" = 1 ]; then
     cat /dev/fb0 > "$FB_DUMP" 2>/dev/null
     # the status bar is the clock that repaints over the app (and the only thing that does)
     lipc-set-prop com.lab126.pillow disableEnablePillow disable 2>&1
+    # powerd must not sleep the device on its idle timer while the reader runs: the reader takes the
+    # touch panel, so powerd sees no activity and its own screensaver would grab the panel mid-book
+    # (the Amazon UI flashing over the app, then a black screen). Sleeping is the app's business -
+    # the power button it handles and the standbyWhenIdle setting.
+    lipc-set-prop com.lab126.powerd preventScreenSaver 1 2>&1
     # the services that hold RAM and would draw
     for job in $TOGGLED_SERVICES; do
         if initctl status $job >/dev/null 2>&1; then
