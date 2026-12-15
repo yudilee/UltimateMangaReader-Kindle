@@ -35,6 +35,10 @@ static inline bool testBit(long bit, const long *array)
     return (array[bit / LONG_BITS] >> bit % LONG_BITS) & 1;
 }
 
+// set by the app through the platform function kindleSetScreenshotCallback; survives the #if above
+// (it was inside the Qt5 branch first, which left the symbol undefined for the Qt6 build)
+void (*KoboTouchHandler::s_screenshotCallback)() = nullptr;
+
 #if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
 using TouchPointState = QEventPoint::State;
 static constexpr TouchPointState PointPressed = QEventPoint::State::Pressed;
@@ -42,8 +46,6 @@ static constexpr TouchPointState PointMoved = QEventPoint::State::Updated;
 static constexpr TouchPointState PointStationary = QEventPoint::State::Stationary;
 static constexpr TouchPointState PointReleased = QEventPoint::State::Released;
 #else
-void (*KoboTouchHandler::s_screenshotCallback)() = nullptr;
-
 using TouchPointState = Qt::TouchPointState;
 static constexpr TouchPointState PointPressed = Qt::TouchPointPressed;
 static constexpr TouchPointState PointMoved = Qt::TouchPointMoved;
