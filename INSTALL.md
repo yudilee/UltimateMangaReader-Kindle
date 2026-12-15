@@ -1,6 +1,6 @@
 # UltimateMangaReader for the Kindle Paperwhite (5th gen and newer)
 
-A manga reader ported to the Kindle, with 19 sources, offline downloads and a layout made for e-ink
+A manga reader ported to the Kindle, with 16 sources, offline downloads and a layout made for e-ink
 (4 tabs, cover grid, Miho-style reader). Indonesian and English sources are both included.
 
 ## What you need
@@ -21,7 +21,7 @@ A manga reader ported to the Kindle, with 19 sources, offline downloads and a la
 3. Eject, then **restart the Kindle once** so it indexes the new tile.
 4. Tap **Ultimate Manga Reader** in your library (or KUAL -> *1. UltimateMangaReader*).
 
-First start needs no network: the 19 sources are bundled. Go to **Updates -> Update Manga Lists**
+First start needs no network: the 16 sources are bundled. Go to **Updates -> Update Manga Lists**
 and pick **Missing** (or a language pill) to download the catalogues - that is the only step that
 uses Wi-Fi besides reading.
 

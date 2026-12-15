@@ -2,7 +2,7 @@
 
 A port of [UltimateMangaReader](https://github.com/Rain92/UltimateMangaReader) to the Kindle
 Paperwhite 5 (and newer, armhf, firmware 5.19.x), built for e-ink: 4-tab layout, cover grid,
-Mihon-style source picker, 19 sources, offline downloads and storage management.
+Mihon-style source picker, 16 sources, offline downloads and storage management.
 
 The device is a jailbroken Kindle and the app runs as a KUAL extension with a library tile; the
 Amazon UI stays up (its status bar is only stopped while the reader has the panel).
@@ -15,7 +15,7 @@ Amazon UI stays up (its status bar is only stopped while the reader has the pane
   modes, touch, power key), 300 dpi typography (logical 618×824 at 2.0×).
 * **Mihon-style UI** — 4 tabs (Library / Browse / Updates / More), cover grid, manga info with
   chapter list (read marks, download marks), reader HUD, progress footer, gamma and flash cadence.
-* **19 sources** — 13 English, 6 Indonesian, with language tags, a source picker (All/EN/ID,
+* **16 sources** — 13 English, 6 Indonesian, with language tags, a source picker (All/EN/ID,
   pinned, cached counts), single-source refresh and a "Missing" update mode.
 * **Works on blocked networks** — DNS over HTTPS (on by default) writes the sources' hosts into
   `/etc/hosts`; optional HTTP/SOCKS5 proxy.
@@ -77,12 +77,9 @@ Bundled sources (`umr/sources/`, installed to `bin/cache/sources/`):
 | MangaPlus | en | |
 | MangaKatana | en | pages in `var thzq = [...]` |
 | Keikomik | id | sitemap-based list |
-| Komik AV | id | `img.imgku` pages |
-| Sekte Komik | id | colorlib-anime theme |
 | MG Komik | id | |
 | Ngomik | id | mangathemesia theme |
 | Manhua Plus | en | madara theme, archive HTML |
-| MangaRead.org | en | madara theme |
 | Aqua Manga | en | madara theme |
 | Akaza Scans | en | mangathemesia theme |
 | Arena Scans | en | mangathemesia theme |
@@ -143,7 +140,8 @@ Bundled sources (`umr/sources/`, installed to `bin/cache/sources/`):
 * **Komik AV** chapter list is JavaScript (Next payload), no links in the HTML; the list works.
 * **MG Komik / Sekte Komik** are unreachable from the development host (403), so their chapter and
   page selectors could not be verified there; the device log shows their errors.
-* **Komiknesia / Komiku / MangaFire** were evaluated and skipped: AJAX/scripted readers (the images
-  are not in the HTML) or a Nuxt app.
+* **Removed** because they don't work here: **MangaRead.org** (503 from Cloudflare), **Komik AV**
+  (chapter list is a JS payload), **Sekte Komik** (Cloudflare challenge). **Komiknesia / Komiku /
+  MangaFire** were evaluated and skipped too: AJAX/scripted readers or a Nuxt app.
 * Amazon removed Kindlets (`.azw2`) in 5.16.2, so a third-party app cannot be a library tile of
   its own — the scriptlet tile is the route that works.
