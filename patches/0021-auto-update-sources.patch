@@ -1,0 +1,118 @@
+From 1655f6db3c5d3d63721445e364f1bab3bbea39e6 Mon Sep 17 00:00:00 2001
+From: yudilee <yudi@hartonomotor-group.com>
+Date: Tue, 15 Dec 2026 15:33:06 +0700
+Subject: [PATCH] Apply source repository updates on open, like the original
+ app
+
+The check already ran at start (and on connect), but it always asked first. A new setting,
+autoUpdateSources (default on, Settings -> Update sources automatically), applies the changes as
+soon as they are found; the questions only come back when it is turned off. The bundled sources are
+merged at start too, so a new deploy installs its sources on the next open without any prompt.
+---
+ src/settings.cpp               | 5 ++++-
+ src/settings.h                 | 2 ++
+ src/widgets/mainwidget.cpp     | 5 ++++-
+ src/widgets/settingsdialog.cpp | 2 ++
+ src/widgets/settingsdialog.ui  | 7 +++++++
+ 5 files changed, 19 insertions(+), 2 deletions(-)
+
+diff --git a/src/settings.cpp b/src/settings.cpp
+index 9ebba94..cbc7af7 100644
+--- a/src/settings.cpp
++++ b/src/settings.cpp
+@@ -25,6 +25,7 @@ void Settings::resetToDefaults()
+     autoSplitSpreads = true;
+     autoContrast = false;
+     wifiSaver = false;
++    autoUpdateSources = true;
+     hideErrorMessages = false;
+     tabAdvance = Right;
+     swipeAdvance = Left;
+@@ -93,7 +94,7 @@ QDataStream &operator<<(QDataStream &str, const Settings &m)
+         << m.buttonAdvance << m.mangaOrder << m.doublePageMode << m.trimPages << m.manhwaMode
+         << m.enabledMangaSources << m.ditheringMode << m.standbyWhenIdle << m.sourcesRepository
+         << m.flashCadence << m.pageGamma << m.readerFooter << m.proxy << m.dohEnabled << m.dohServer
+-        << m.pinnedSources << m.panelMode << m.autoSplitSpreads << m.autoContrast << m.wifiSaver;
++        << m.pinnedSources << m.panelMode << m.autoSplitSpreads << m.autoContrast << m.wifiSaver << m.autoUpdateSources;
+ 
+     return str;
+ }
+@@ -130,6 +131,8 @@ QDataStream &operator>>(QDataStream &str, Settings &m)
+         str >> m.autoContrast;
+     if (!str.atEnd())
+         str >> m.wifiSaver;
++    if (!str.atEnd())
++        str >> m.autoUpdateSources;
+ 
+     return str;
+ }
+diff --git a/src/settings.h b/src/settings.h
+index c03b38f..7540586 100644
+--- a/src/settings.h
++++ b/src/settings.h
+@@ -49,6 +49,8 @@ public:
+     bool autoContrast;
+     // Turn Wi-Fi off while reading already-downloaded offline chapters
+     bool wifiSaver;
++    // Apply the source repository updates as soon as they are found (on open, as the original app)
++    bool autoUpdateSources;
+ 
+     // by the name of the source, the ones that aren't in it are enabled (see SourceRegistry)
+     QMap<QString, bool> enabledMangaSources;
+diff --git a/src/widgets/mainwidget.cpp b/src/widgets/mainwidget.cpp
+index 80cba68..ed45fc1 100644
+--- a/src/widgets/mainwidget.cpp
++++ b/src/widgets/mainwidget.cpp
+@@ -835,7 +835,10 @@ void MainWidget::offerSourceUpdate()
+         return;
+     auto changes = *std::exchange(pendingSourceUpdate, std::nullopt);
+ 
+-    if (!sourceUpdateDialog->ask("Source updates", changes.summary() + ".\n\nUpdate the sources now?", "Update",
++    // the original app checks on open and downloads the updates: with the setting (default) on, there
++    // is no question, the changes are applied right away
++    if (!core->settings.autoUpdateSources &&
++        !sourceUpdateDialog->ask("Source updates", changes.summary() + ".\n\nUpdate the sources now?", "Update",
+                                  "Later"))
+         return;
+ 
+diff --git a/src/widgets/settingsdialog.cpp b/src/widgets/settingsdialog.cpp
+index 2cbdd3d..c671b62 100644
+--- a/src/widgets/settingsdialog.cpp
++++ b/src/widgets/settingsdialog.cpp
+@@ -130,6 +130,7 @@ void SettingsDialog::resetUI()
+         checkBoxWifiSaver->setChecked(settings->wifiSaver);
+     ui->lineEditProxy->setText(settings->proxy);
+     ui->checkBoxDoh->setChecked(settings->dohEnabled);
++    ui->checkBoxAutoUpdateSources->setChecked(settings->autoUpdateSources);
+     ui->lineEditDohServer->setText(settings->dohServer);
+ 
+     // a url has no spaces where it could wrap
+@@ -186,6 +187,7 @@ void SettingsDialog::updateSettings()
+     if (oldProxy != settings->proxy)
+         emit proxyChanged();
+ 
++    settings->autoUpdateSources = ui->checkBoxAutoUpdateSources->isChecked();
+     settings->pageGamma = qBound(-10, ui->horizontalSliderGamma->value(), 10);
+     settings->readerFooter = ui->checkBoxReaderFooter->isChecked();
+     if (checkBoxPanelMode)
+diff --git a/src/widgets/settingsdialog.ui b/src/widgets/settingsdialog.ui
+index e2d56b7..aef53e7 100644
+--- a/src/widgets/settingsdialog.ui
++++ b/src/widgets/settingsdialog.ui
+@@ -550,6 +550,13 @@ very long pages (requires clear cache)</string>
+          </item>
+         </layout>
+        </item>
++       <item>
++        <widget class="QCheckBox" name="checkBoxAutoUpdateSources">
++         <property name="text">
++          <string>Update sources automatically</string>
++         </property>
++        </widget>
++       </item>
+        <item>
+         <layout class="QHBoxLayout" name="horizontalLayoutProxy">
+          <item>
+-- 
+2.34.1
+
