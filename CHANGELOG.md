@@ -15,7 +15,7 @@ Amazon UI stays up (its status bar is only stopped while the reader has the pane
   modes, touch, power key), 300 dpi typography (logical 618×824 at 2.0×).
 * **Mihon-style UI** — 4 tabs (Library / Browse / Updates / More), cover grid, manga info with
   chapter list (read marks, download marks), reader HUD, progress footer, gamma and flash cadence.
-* **16 sources** — 13 English, 6 Indonesian, with language tags, a source picker (All/EN/ID,
+* **16 sources** — 12 English, 4 Indonesian, with language tags, a source picker (All/EN/ID,
   pinned, cached counts), single-source refresh and a "Missing" update mode.
 * **Works on blocked networks** — DNS over HTTPS (on by default) writes the sources' hosts into
   `/etc/hosts`; optional HTTP/SOCKS5 proxy.
