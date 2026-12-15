@@ -2,7 +2,7 @@
 
 A port of [UltimateMangaReader](https://github.com/Rain92/UltimateMangaReader) to the Kindle
 Paperwhite 5 (and newer, armhf, firmware 5.19.x), built for e-ink: 4-tab layout, cover grid,
-Mihon-style source picker, 17 sources, offline downloads and storage management.
+Mihon-style source picker, 19 sources, offline downloads and storage management.
 
 The device is a jailbroken Kindle and the app runs as a KUAL extension with a library tile; the
 Amazon UI stays up (its status bar is only stopped while the reader has the panel).
@@ -15,7 +15,7 @@ Amazon UI stays up (its status bar is only stopped while the reader has the pane
   modes, touch, power key), 300 dpi typography (logical 618×824 at 2.0×).
 * **Mihon-style UI** — 4 tabs (Library / Browse / Updates / More), cover grid, manga info with
   chapter list (read marks, download marks), reader HUD, progress footer, gamma and flash cadence.
-* **17 sources** — 12 English, 5 Indonesian, with language tags, a source picker (All/EN/ID,
+* **19 sources** — 13 English, 6 Indonesian, with language tags, a source picker (All/EN/ID,
   pinned, cached counts), single-source refresh and a "Missing" update mode.
 * **Works on blocked networks** — DNS over HTTPS (on by default) writes the sources' hosts into
   `/etc/hosts`; optional HTTP/SOCKS5 proxy.
@@ -86,6 +86,8 @@ Bundled sources (`umr/sources/`, installed to `bin/cache/sources/`):
 | Aqua Manga | en | madara theme |
 | Akaza Scans | en | mangathemesia theme |
 | Arena Scans | en | mangathemesia theme |
+| Komik Station | id | mangathemesia theme |
+| Aster Scans | en | mangathemesia theme |
 
 * Every source carries a `language:` tag (`common.lua` schema extended), so the UI can filter and
   group them; index versions are independent per source.
