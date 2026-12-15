@@ -26,8 +26,9 @@ if [ -f "$SRC/documents/umr.sh" ]; then
 fi
 
 cp "$ROOT/INSTALL.md" "$stage/README.md"
+cp "$ROOT/CHANGELOG.md" "$stage/CHANGELOG.md"
 
 mkdir -p "$(dirname "$OUT")"
 rm -f "$OUT"
-(cd "$stage" && zip -r -q "$OUT" extensions documents README.md)
+(cd "$stage" && zip -r -q "$OUT" extensions documents README.md CHANGELOG.md)
 printf 'release: %s (%s, %s files)\n' "$OUT" "$(du -h "$OUT" | cut -f1)" "$(unzip -l "$OUT" | tail -1 | awk '{print $2}')"

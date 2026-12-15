@@ -1,0 +1,147 @@
+# UltimateMangaReader for Kindle — Changelog
+
+A port of [UltimateMangaReader](https://github.com/Rain92/UltimateMangaReader) to the Kindle
+Paperwhite 5 (and newer, armhf, firmware 5.19.x), built for e-ink: 4-tab layout, cover grid,
+Mihon-style source picker, 17 sources, offline downloads and storage management.
+
+The device is a jailbroken Kindle and the app runs as a KUAL extension with a library tile; the
+Amazon UI stays up (its status bar is only stopped while the reader has the panel).
+
+---
+
+## Highlights
+
+* **Kindle Paperwhite 5 port** — Qt 6.12 cross build, own platform plugin (hwtcon e-ink refresh
+  modes, touch, power key), 300 dpi typography (logical 618×824 at 2.0×).
+* **Mihon-style UI** — 4 tabs (Library / Browse / Updates / More), cover grid, manga info with
+  chapter list (read marks, download marks), reader HUD, progress footer, gamma and flash cadence.
+* **17 sources** — 12 English, 5 Indonesian, with language tags, a source picker (All/EN/ID,
+  pinned, cached counts), single-source refresh and a "Missing" update mode.
+* **Works on blocked networks** — DNS over HTTPS (on by default) writes the sources' hosts into
+  `/etc/hosts`; optional HTTP/SOCKS5 proxy.
+* **Kindle integration** — library tile with cover, KUAL menu with icon, sleep screen with the
+  cover of the manga being read, two-finger screenshot, sane sleep/suspend handling.
+* **Storage** — cache breakdown per manga, clear cache, page-image cap, free-space reserve.
+
+---
+
+## 1. Kindle port (patch 0001)
+
+* Cross-toolchain build for armhf (`arm-kindlehf-linux-gnueabihf`), Qt 6.12.1.
+* Qt platform plugin: framebuffer + e-ink waveforms (GC16 flashing, REAGL/GC16 partials, A2 while
+  dragging), touch via `/dev/input`, power key as `Qt::Key_PowerDown`, frontlight via sysfs,
+  battery/charging via `lipc`.
+* Launcher modelled on KOReader's `koreader.sh`: framework stays up (network, powerd, lipc keep
+  working), status bar (pillow) disabled while the reader runs, RAM-heavy jobs toggled off, USB mass
+  storage stopped while reading, panel restored on exit.
+
+## 2. UI (patches 0002, 0003, 0013)
+
+* 4-tab navigation, library cover grid with pagination, manga info page, chapter list with read and
+  downloaded marks, reader HUD.
+* Typography scaled for 300 dpi (`logicaldpitarget=150` → 2.0× on the PW5).
+* Browse: source picker (`Source [LANG] ▾`) with **All / EN / ID** pills, pinned sources, cached
+  counts, pin stars and the **All** (search every downloaded catalogue) and **↻** (update only the
+  current source) buttons.
+* Updates: quick-select pills (None / Missing / EN / ID / All), per-source language tag and count,
+  grouped source lists; the dialog scrolls and never pushes its buttons off screen.
+* Settings: sources grouped by language, gamma slider, reader footer, proxy, DoH.
+
+## 3. Reader (patches 0004, 0005, 0008)
+
+* Back button, frontlight scale fix, virtual keyboard, updater dialog, cover box.
+* WebP decoding, full-screen refresh, page gamma LUT, progress/footer, refresh button.
+* Sleep: `standbyWhenIdle` optional; power key handled by the app.
+
+## 4. Covers (patch 0007, later refinements)
+
+* Invalid covers (HTML error pages, interrupted transfers) are detected and removed; downloads are
+  atomic (`cover.jpg.new` → `cover.jpg`), a failing refresh never replaces a working cover.
+* Plain-HTTP cover hosts are retried over HTTPS.
+* Signed cover URLs (MangaDex `?token=…`) refresh the manga info once.
+* Sites that serve a resized cover (`-350x500`) get the **original** tried too when the cover is
+  under 600 px, and such covers are retried after a day instead of a week. The library grid, info
+  page and screensaver all use the same cover file.
+
+## 5. Sources
+
+Bundled sources (`umr/sources/`, installed to `bin/cache/sources/`):
+
+| Source | Language | Notes |
+|---|---|---|
+| Mangakakalot | en | |
+| MangaTown | en | |
+| MangaHere | en | |
+| MangaDex | en | |
+| Comick | en | |
+| MangaPlus | en | |
+| MangaKatana | en | pages in `var thzq = [...]` |
+| Keikomik | id | sitemap-based list |
+| Komik AV | id | `img.imgku` pages |
+| Sekte Komik | id | colorlib-anime theme |
+| MG Komik | id | |
+| Ngomik | id | mangathemesia theme |
+| Manhua Plus | en | madara theme, archive HTML |
+| MangaRead.org | en | madara theme |
+| Aqua Manga | en | madara theme |
+| Akaza Scans | en | mangathemesia theme |
+| Arena Scans | en | mangathemesia theme |
+
+* Every source carries a `language:` tag (`common.lua` schema extended), so the UI can filter and
+  group them; index versions are independent per source.
+* Fixed a whole class of parser bugs: the chapter parsers now read only the real chapter rows (no
+  fallback to the whole page), keep only manga URLs in the list (the archives also link chapters and
+  pagination — no more double/triple entries), store **relative** list/chapter URLs (the app prepends
+  `baseUrl`), trim whitespace in `src`, and pick the reader div that actually holds images.
+* Only sources that are `SAFE` or `MIXED` in Mihon's repo were added (no NSFW).
+* Diagnostics and a raw-HTML dump helper (`bin/dump.txt`) for writing scrapers without a browser.
+
+## 6. Network (patches 0010, 0011, 0016)
+
+* **DNS over HTTPS**: resolves every enabled source's host and its declared CDN hosts via
+  `https://cloudflare-dns.com/dns-query` and writes them into `/etc/hosts` (marked blocks; cleared
+  when turned off). **On by default** — needed on ISPs that block the sources.
+* HTTP/SOCKS5 **proxy** setting.
+* The "update source repository" no longer removes bundled-only sources.
+
+## 7. Storage (patch 0009)
+
+* Storage dialog: breakdown (lists, covers, pages, other), per-manga cache list with image counts
+  and sizes, delete per manga, clear categories with confirmation.
+* Constants: 40 MB minimum free, 150 MB warn, 80 MB for lists, 150 MB image cache; the least
+  recently read mangas lose their pages first.
+
+## 8. Kindle integration (patches 0012, 0014, 0018, 0019, +)
+
+* **Library tile**: `documents/umr.sh` — a scriptlet (`# Name:`, `# Icon: data:image/jpeg;base64,…`,
+  `# DontUseFBInk`) that the Kindle shows as a book with the generated UMR cover and runs the reader
+  when tapped; plus `umr.sh.sdr/icon.jpeg`. KUAL gets the same cover as its icon.
+* **Screensaver**: cover of the manga being read → most recently read favorite → UMR's own cover →
+  the user's `screensavers/` folder. Rendered at the physical resolution (1236×1648) and centred.
+* **Sleep**: `preventScreenSaver 1` while reading, released on exit — the framework no longer
+  sleeps the device behind the app (which used to flash the Amazon UI, then black).
+* **Screenshots**: the Kindle's two-finger opposite-corners gesture is recognised by the platform
+  plugin and saved to `/mnt/us/screenshots/umr-<date>-<time>.png`; the same is available from
+  **More → Screenshot**.
+* More/burger open the menu in the same place; Library grid is 3 columns from the first open.
+
+## 9. Packaging
+
+* `make-release.sh` → `dist/UltimateMangaReader-kindle.zip` (≈45 MB): `extensions/umr` without the
+  device cache, `documents/umr.sh` + cover, `README.md`. Copy both folders to the Kindle's root,
+  restart once, tap the tile.
+* `INSTALL.md` with the install steps, reading tips, blocked-source workaround and storage notes.
+* `patches/` holds the 19 incremental patches of the port; `PROGRESS.md` is the working log.
+
+---
+
+## Known limitations
+
+* **MangaRead.org** answers 503 to this network (Cloudflare) — needs the proxy.
+* **Komik AV** chapter list is JavaScript (Next payload), no links in the HTML; the list works.
+* **MG Komik / Sekte Komik** are unreachable from the development host (403), so their chapter and
+  page selectors could not be verified there; the device log shows their errors.
+* **Komiknesia / Komiku / MangaFire** were evaluated and skipped: AJAX/scripted readers (the images
+  are not in the HTML) or a Nuxt app.
+* Amazon removed Kindlets (`.azw2`) in 5.16.2, so a third-party app cannot be a library tile of
+  its own — the scriptlet tile is the route that works.
