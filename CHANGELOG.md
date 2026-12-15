@@ -21,6 +21,8 @@ Amazon UI stays up (its status bar is only stopped while the reader has the pane
   `/etc/hosts`; optional HTTP/SOCKS5 proxy.
 * **Kindle integration** — library tile with cover, KUAL menu with icon, sleep screen with the
   cover of the manga being read, two-finger screenshot, sane sleep/suspend handling.
+* **Reading** — Guided View panels (RTL/LTR), auto-split spreads, Crisp Ink auto-contrast, Continue
+  Reading banner, Local `.cbz`/`.zip`/folder source, Wi-Fi saver.
 * **Storage** — cache breakdown per manga, clear cache, page-image cap, free-space reserve.
 
 ---
@@ -131,6 +133,27 @@ Bundled sources (`umr/sources/`, installed to `bin/cache/sources/`):
   restart once, tap the tile.
 * `INSTALL.md` with the install steps, reading tips, blocked-source workaround and storage notes.
 * `patches/` holds the 19 incremental patches of the port; `PROGRESS.md` is the working log.
+
+
+## 10. Reading and library upgrades (patch 0020)
+
+* **Guided View (panels)** — automatic panel detection on the page (X-Y cut, white and dark gutters,
+  wide spreads), stepped panel by panel in **RTL** or **LTR** order; the reader bottom bar has a
+  `Panels: Off → RTL → LTR` toggle. A page with a single panel advances directly.
+* **Auto-split spreads** — pages wider than `height × 1.2` are split into halves in reading order.
+* **Crisp Ink (auto-contrast)** — 2%–98% histogram stretch into the cached gamma LUT, so it costs
+  nothing per paint; optional in Settings.
+* **Continue Reading** — a 1-tap banner at the top of the Library (`▶ Continue: <title> · Ch. X/Y`),
+  opens the reader at the last page. The Library toolbar also has **↻ Check** (check favorites for
+  new chapters).
+* **Wi-Fi Saver** — optional: when a chapter is fully downloaded, turning Wi-Fi off while reading and
+  reconnecting when you leave the reader.
+* **Local source** — drop `.cbz` / `.zip` / image folders into `/mnt/us/manga/` and read them from
+  **Browse → Local** (covers, chapters, Guided View, screensaver).
+* **Multi-Kindle launcher** — the launcher probes the backlight node and picks the DPI target from
+  the framebuffer width (PW5 150, 145, 120), so the same bundle works on more Kindles.
+* **Slimmer release zip** — drops the unused full-version `.so` duplicates and `.git`, roughly
+  halving the download (~45 MB → ~24 MB). `common.nextData(html)` for Next.js sources.
 
 ---
 

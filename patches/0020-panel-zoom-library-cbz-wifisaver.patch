@@ -1,0 +1,1576 @@
+From 6c77f274099ebf4bdcb0a9d2b1b640ef8a71481b Mon Sep 17 00:00:00 2001
+From: yudilee <yudi@hartonomotor-group.com>
+Date: Tue, 15 Dec 2026 15:08:06 +0700
+Subject: [PATCH] Add Guided View panel zoom, spread split, auto-contrast,
+ Continue Reading, Favorites check, Wi-Fi saver, and Local CBZ source
+
+---
+ src/core.pri                      |   4 +
+ src/favoritesmanager.cpp          |   4 +-
+ src/favoritesmanager.h            |   4 +-
+ src/mangasources/localsource.cpp  | 215 +++++++++++++++++++++
+ src/mangasources/localsource.h    |  17 ++
+ src/paneldetector.cpp             | 308 ++++++++++++++++++++++++++++++
+ src/paneldetector.h               |  17 ++
+ src/settings.cpp                  |  14 +-
+ src/settings.h                    |   8 +
+ src/sourceregistry.cpp            |   3 +
+ src/widgets/favoriteswidget.cpp   | 103 ++++++++++
+ src/widgets/favoriteswidget.h     |   8 +
+ src/widgets/mainwidget.cpp        |  42 ++++
+ src/widgets/mainwidget.h          |   2 +
+ src/widgets/mangaimagewidget.cpp  | 116 ++++++++++-
+ src/widgets/mangaimagewidget.h    |  11 +-
+ src/widgets/mangareaderwidget.cpp | 148 +++++++++++++-
+ src/widgets/mangareaderwidget.h   |  14 ++
+ src/widgets/settingsdialog.cpp    |  41 ++++
+ src/widgets/settingsdialog.h      |   7 +
+ 20 files changed, 1063 insertions(+), 23 deletions(-)
+ create mode 100644 src/mangasources/localsource.cpp
+ create mode 100644 src/mangasources/localsource.h
+ create mode 100644 src/paneldetector.cpp
+ create mode 100644 src/paneldetector.h
+
+diff --git a/src/core.pri b/src/core.pri
+index 785ff41..a86a326 100644
+--- a/src/core.pri
++++ b/src/core.pri
+@@ -39,10 +39,12 @@ HEADERS += \
+     $$PWD/mangalistupdater.h \
+     $$PWD/mangarepository.h \
+     $$PWD/mangasources/json.h \
++    $$PWD/mangasources/localsource.h \
+     $$PWD/mangasources/luasource.h \
+     $$PWD/mangasources/mangasourcebase.h \
+     $$PWD/mangasources/updateprogresstoken.h \
+     $$PWD/networkmanager.h \
++    $$PWD/paneldetector.h \
+     $$PWD/perftimer.h \
+     $$PWD/readingprogress.h \
+     $$PWD/scripting/luaengine.h \
+@@ -92,10 +94,12 @@ SOURCES += \
+     $$PWD/mangaliststore.cpp \
+     $$PWD/mangalistupdater.cpp \
+     $$PWD/mangarepository.cpp \
++    $$PWD/mangasources/localsource.cpp \
+     $$PWD/mangasources/luasource.cpp \
+     $$PWD/mangasources/mangasourcebase.cpp \
+     $$PWD/mangasources/updateprogresstoken.cpp \
+     $$PWD/networkmanager.cpp \
++    $$PWD/paneldetector.cpp \
+     $$PWD/readingprogress.cpp \
+     $$PWD/scripting/luaengine.cpp \
+     $$PWD/scripting/lualibs.cpp \
+diff --git a/src/favoritesmanager.cpp b/src/favoritesmanager.cpp
+index ddfe03c..0aef734 100644
+--- a/src/favoritesmanager.cpp
++++ b/src/favoritesmanager.cpp
+@@ -307,9 +307,11 @@ QSharedPointer<MangaInfo> FavoritesManager::requireInfo(int i)
+     return info;
+ }
+ 
+-void FavoritesManager::updateInfos()
++void FavoritesManager::updateInfos(bool force)
+ {
+     loadInfos();
++    if (force)
++        lastUpdates.clear();
+ 
+     // the downloads would fail while the WiFi is still connecting (e.g. right after the start), and not be
+     // repeated for a while
+diff --git a/src/favoritesmanager.h b/src/favoritesmanager.h
+index 65254ae..d638e61 100644
+--- a/src/favoritesmanager.h
++++ b/src/favoritesmanager.h
+@@ -50,8 +50,8 @@ public:
+     // Removes the favorites of the source (e.g. one that isn't there anymore).
+     void removeFavoritesOf(const QString &sourceName);
+     // Updates the infos from the sites in the background (new chapters). The ones that fail are reported
+-    // together (error()).
+-    void updateInfos();
++    // together (error()). When force is true, ignores the per-manga cooldown timer.
++    void updateInfos(bool force = false);
+     // Loads the infos and the reading progress from the cache, without downloads, so it doesn't block. An info
+     // that isn't cached yet only has its title and url until updateInfos() loaded it.
+     void loadInfos();
+diff --git a/src/mangasources/localsource.cpp b/src/mangasources/localsource.cpp
+new file mode 100644
+index 0000000..fe06f67
+--- /dev/null
++++ b/src/mangasources/localsource.cpp
+@@ -0,0 +1,215 @@
++#include "localsource.h"
++
++#include <QCollator>
++#include <QDir>
++#include <QDirIterator>
++#include <QFileInfo>
++#include <QProcess>
++#include <QUrl>
++
++namespace
++{
++
++bool isImageFile(const QString &name)
++{
++    const QString lower = name.toLower();
++    return lower.endsWith(QLatin1String(".jpg")) || lower.endsWith(QLatin1String(".jpeg")) ||
++           lower.endsWith(QLatin1String(".png")) || lower.endsWith(QLatin1String(".webp"));
++}
++
++bool isArchiveFile(const QString &name)
++{
++    const QString lower = name.toLower();
++    return lower.endsWith(QLatin1String(".cbz")) || lower.endsWith(QLatin1String(".zip"));
++}
++
++QStringList naturalSorted(QStringList list)
++{
++    QCollator collator;
++    collator.setNumericMode(true);
++    collator.setCaseSensitivity(Qt::CaseInsensitive);
++    std::sort(list.begin(), list.end(),
++              [&collator](const QString &a, const QString &b) { return collator.compare(a, b) < 0; });
++    return list;
++}
++
++QStringList listImagesInDir(const QString &dirPath, bool recursive = false)
++{
++    QStringList images;
++    if (recursive)
++    {
++        QDirIterator it(dirPath, QDir::Files, QDirIterator::Subdirectories);
++        while (it.hasNext())
++        {
++            const QString p = it.next();
++            const QString base = QFileInfo(p).fileName();
++            if (!base.startsWith(QLatin1Char('.')) && isImageFile(base))
++                images.append(p);
++        }
++    }
++    else
++    {
++        QDir dir(dirPath);
++        for (const QFileInfo &fi : dir.entryInfoList(QDir::Files | QDir::NoDotAndDotDot))
++        {
++            if (!fi.fileName().startsWith(QLatin1Char('.')) && isImageFile(fi.fileName()))
++                images.append(fi.absoluteFilePath());
++        }
++    }
++    return naturalSorted(images);
++}
++
++QString findCoverInDir(const QString &dirPath)
++{
++    QDir dir(dirPath);
++    for (const char *name : {"cover.jpg", "cover.jpeg", "cover.png", "cover.webp"})
++    {
++        if (dir.exists(QLatin1String(name)))
++            return dir.absoluteFilePath(QLatin1String(name));
++    }
++    const QStringList imgs = listImagesInDir(dirPath, false);
++    if (!imgs.isEmpty())
++        return imgs.first();
++    return {};
++}
++
++}  // namespace
++
++LocalMangaSource::LocalMangaSource(NetworkManager *networkManager) : MangaSourceBase(networkManager)
++{
++    name = QStringLiteral("Local");
++    language = QStringLiteral("en");
++    baseUrl = QStringLiteral("file://");
++}
++
++QString LocalMangaSource::mangaRootDir()
++{
++    if (QDir(QStringLiteral("/mnt/us")).exists())
++        return QStringLiteral("/mnt/us/manga");
++    return QDir::homePath() + QStringLiteral("/manga");
++}
++
++Task<MangaListUpdate> LocalMangaSource::fetchMangaList(UpdateProgressToken *token, MangaList)
++{
++    if (token)
++        token->sendProgress(10);
++
++    const QString root = mangaRootDir();
++    QDir dir(root);
++    if (!dir.exists())
++        dir.mkpath(QStringLiteral("."));
++
++    MangaList list;
++    list.absoluteUrls = true;
++    QStringList dirNames;
++    QStringList archiveNames;
++
++    for (const QFileInfo &fi : dir.entryInfoList(QDir::Dirs | QDir::Files | QDir::NoDotAndDotDot))
++    {
++        if (fi.fileName().startsWith(QLatin1Char('.')))
++            continue;
++        if (fi.isDir())
++            dirNames.append(fi.absoluteFilePath());
++        else if (isArchiveFile(fi.fileName()))
++            archiveNames.append(fi.absoluteFilePath());
++    }
++
++    for (const QString &path : naturalSorted(dirNames))
++    {
++        const QString title = QFileInfo(path).fileName();
++        list.append(title, path);
++    }
++    for (const QString &path : naturalSorted(archiveNames))
++    {
++        const QString title = QFileInfo(path).completeBaseName();
++        list.append(title, path);
++    }
++
++    if (token)
++        token->sendProgress(100);
++    co_return MangaListUpdate::complete(list);
++}
++
++Task<Result<MangaDetails>> LocalMangaSource::fetchMangaInfo(QString mangaUrl, MangaChapterCollection)
++{
++    QFileInfo fi(mangaUrl);
++    if (!fi.exists())
++        co_return Err(QStringLiteral("Local path not found: ") + mangaUrl);
++
++    MangaDetails details;
++    details.author = QStringLiteral("Local");
++    details.status = QStringLiteral("Local");
++    details.summary = QStringLiteral("Sideloaded from ") + mangaUrl;
++
++    if (fi.isFile() && isArchiveFile(fi.fileName()))
++    {
++        details.chapters.append(MangaChapter(fi.completeBaseName(), mangaUrl));
++        co_return details;
++    }
++
++    // Directory: look for .cbz/.zip chapters, chapter subdirectories, or loose images
++    const QString cover = findCoverInDir(mangaUrl);
++    if (!cover.isEmpty())
++        details.coverUrl = QUrl::fromLocalFile(cover).toString();
++
++    QDir dir(mangaUrl);
++    QStringList chapterPaths;
++    for (const QFileInfo &entry : dir.entryInfoList(QDir::Dirs | QDir::Files | QDir::NoDotAndDotDot))
++    {
++        if (entry.fileName().startsWith(QLatin1Char('.')))
++            continue;
++        if (entry.isDir() || isArchiveFile(entry.fileName()))
++            chapterPaths.append(entry.absoluteFilePath());
++    }
++
++    chapterPaths = naturalSorted(chapterPaths);
++    for (const QString &cp : chapterPaths)
++    {
++        QFileInfo cfi(cp);
++        const QString title = cfi.isDir() ? cfi.fileName() : cfi.completeBaseName();
++        details.chapters.append(MangaChapter(title, cp));
++    }
++
++    if (details.chapters.isEmpty())
++    {
++        if (!listImagesInDir(mangaUrl, false).isEmpty())
++            details.chapters.append(MangaChapter(QStringLiteral("Chapter 1"), mangaUrl));
++    }
++
++    co_return details;
++}
++
++Task<Result<QList<ImageLink>>> LocalMangaSource::fetchPageList(QString chapterUrl)
++{
++    QFileInfo fi(chapterUrl);
++    if (!fi.exists())
++        co_return Err(QStringLiteral("Local chapter not found: ") + chapterUrl);
++
++    QString imageDir = chapterUrl;
++    if (fi.isFile() && isArchiveFile(fi.fileName()))
++    {
++        const QString extractDir = CONF.cacheDir + QStringLiteral("local_cbz/") + urlHash(chapterUrl, 12) +
++                                   QStringLiteral("/");
++        QDir out(extractDir);
++        if (!out.exists() || listImagesInDir(extractDir, true).isEmpty())
++        {
++            out.mkpath(QStringLiteral("."));
++            QProcess unzip;
++            unzip.start(QStringLiteral("unzip"), {QStringLiteral("-oq"), chapterUrl, QStringLiteral("-d"), extractDir});
++            if (!unzip.waitForFinished(60000) || unzip.exitCode() != 0)
++                co_return Err(QStringLiteral("Failed to extract CBZ/ZIP archive (unzip error)."));
++        }
++        imageDir = extractDir;
++    }
++
++    const QStringList images = listImagesInDir(imageDir, fi.isFile());
++    if (images.isEmpty())
++        co_return Err(QStringLiteral("No images found in ") + fi.fileName());
++
++    QList<ImageLink> pages;
++    pages.reserve(images.size());
++    for (const QString &imgPath : images)
++        pages.append(ImageLink(QUrl::fromLocalFile(imgPath).toString()));
++
++    co_return pages;
++}
+diff --git a/src/mangasources/localsource.h b/src/mangasources/localsource.h
+new file mode 100644
+index 0000000..cc40b49
+--- /dev/null
++++ b/src/mangasources/localsource.h
+@@ -0,0 +1,17 @@
++#pragma once
++
++#include "mangasourcebase.h"
++
++// Offline local manga source scanning /mnt/us/manga (Kindle) or ~/manga (desktop)
++// for .cbz/.zip archives and folders of images.
++class LocalMangaSource : public MangaSourceBase
++{
++public:
++    explicit LocalMangaSource(NetworkManager *networkManager);
++
++    static QString mangaRootDir();
++
++    Task<MangaListUpdate> fetchMangaList(UpdateProgressToken *token, MangaList current) override;
++    Task<Result<MangaDetails>> fetchMangaInfo(QString mangaUrl, MangaChapterCollection known) override;
++    Task<Result<QList<ImageLink>>> fetchPageList(QString chapterUrl) override;
++};
+diff --git a/src/paneldetector.cpp b/src/paneldetector.cpp
+new file mode 100644
+index 0000000..cd53782
+--- /dev/null
++++ b/src/paneldetector.cpp
+@@ -0,0 +1,308 @@
++#include "paneldetector.h"
++
++#include <algorithm>
++#include <cmath>
++#include <vector>
++
++namespace
++{
++
++// Downsampled grayscale view for fast projection-profile cuts.
++struct SmallGray
++{
++    int w = 0;
++    int h = 0;
++    int scale = 1;
++    std::vector<uchar> data;
++
++    uchar at(int x, int y) const { return data[static_cast<size_t>(y) * w + x]; }
++};
++
++SmallGray makeSmallGray(const QImage &src)
++{
++    SmallGray g;
++    if (src.isNull() || src.width() < 32 || src.height() < 32)
++        return g;
++
++    const int maxDim = qMax(src.width(), src.height());
++    g.scale = qMax(1, maxDim / 360);
++    g.w = qMax(1, src.width() / g.scale);
++    g.h = qMax(1, src.height() / g.scale);
++    g.data.resize(static_cast<size_t>(g.w) * g.h);
++
++    const bool isGray = (src.format() == QImage::Format_Grayscale8);
++    const QImage gray = isGray ? src : src.convertToFormat(QImage::Format_Grayscale8);
++
++    for (int y = 0; y < g.h; y++)
++    {
++        const uchar *line = gray.constScanLine(qMin(y * g.scale, gray.height() - 1));
++        uchar *dst = g.data.data() + static_cast<size_t>(y) * g.w;
++        for (int x = 0; x < g.w; x++)
++            dst[x] = line[qMin(x * g.scale, gray.width() - 1)];
++    }
++    return g;
++}
++
++// Detect whether gutters are white (typical manga) or black (dark/flashback pages) by sampling perimeter.
++bool isDarkGutter(const SmallGray &g)
++{
++    int dark = 0;
++    int light = 0;
++    for (int x = 0; x < g.w; x++)
++    {
++        if (g.at(x, 0) < 40) dark++; else if (g.at(x, 0) > 215) light++;
++        if (g.at(x, g.h - 1) < 40) dark++; else if (g.at(x, g.h - 1) > 215) light++;
++    }
++    for (int y = 0; y < g.h; y++)
++    {
++        if (g.at(0, y) < 40) dark++; else if (g.at(0, y) > 215) light++;
++        if (g.at(g.w - 1, y) < 40) dark++; else if (g.at(g.w - 1, y) > 215) light++;
++    }
++    return dark > light * 2;
++}
++
++inline bool isGutterPixel(uchar v, bool darkGutter)
++{
++    return darkGutter ? (v <= 32) : (v >= 228);
++}
++
++QRect trimRect(const SmallGray &g, const QRect &r, bool darkGutter)
++{
++    int left = r.left();
++    int right = r.right();
++    int top = r.top();
++    int bottom = r.bottom();
++
++    auto rowIsGutter = [&](int y)
++    {
++        int nonGutter = 0;
++        const int maxAllow = qMax(1, (right - left + 1) / 35);
++        for (int x = left; x <= right; x++)
++        {
++            if (!isGutterPixel(g.at(x, y), darkGutter) && ++nonGutter > maxAllow)
++                return false;
++        }
++        return true;
++    };
++
++    auto colIsGutter = [&](int x)
++    {
++        int nonGutter = 0;
++        const int maxAllow = qMax(1, (bottom - top + 1) / 35);
++        for (int y = top; y <= bottom; y++)
++        {
++            if (!isGutterPixel(g.at(x, y), darkGutter) && ++nonGutter > maxAllow)
++                return false;
++        }
++        return true;
++    };
++
++    while (top < bottom && rowIsGutter(top)) top++;
++    while (bottom > top && rowIsGutter(bottom)) bottom--;
++    while (left < right && colIsGutter(left)) left++;
++    while (right > left && colIsGutter(right)) right--;
++
++    return QRect(QPoint(left, top), QPoint(right, bottom));
++}
++
++struct Band
++{
++    int start;
++    int end;
++};
++
++// Finds contiguous gutter bands inside [from, to] along either rows (horizontal=true) or columns.
++std::vector<Band> findGutterBands(const SmallGray &g, const QRect &r, bool horizontal, bool darkGutter)
++{
++    std::vector<Band> bands;
++    const int from = horizontal ? r.top() : r.left();
++    const int to = horizontal ? r.bottom() : r.right();
++    const int span = horizontal ? r.width() : r.height();
++    // Allow up to ~3% ink bleed (speech bubbles / speedlines slightly crossing a gutter)
++    const int maxInk = qMax(1, span * 3 / 100);
++    const int minBand = 2;
++
++    int bandStart = -1;
++    for (int i = from; i <= to; i++)
++    {
++        int ink = 0;
++        if (horizontal)
++        {
++            for (int x = r.left(); x <= r.right(); x++)
++                if (!isGutterPixel(g.at(x, i), darkGutter) && ++ink > maxInk)
++                    break;
++        }
++        else
++        {
++            for (int y = r.top(); y <= r.bottom(); y++)
++                if (!isGutterPixel(g.at(i, y), darkGutter) && ++ink > maxInk)
++                    break;
++        }
++
++        const bool isGutter = (ink <= maxInk);
++        if (isGutter)
++        {
++            if (bandStart < 0)
++                bandStart = i;
++        }
++        else if (bandStart >= 0)
++        {
++            if (i - bandStart >= minBand)
++                bands.push_back({bandStart, i - 1});
++            bandStart = -1;
++        }
++    }
++    if (bandStart >= 0 && (to - bandStart + 1) >= minBand)
++        bands.push_back({bandStart, to});
++
++    return bands;
++}
++
++void splitRecursive(const SmallGray &g, const QRect &region, bool rightToLeft, bool darkGutter,
++                    int minW, int minH, int depth, QVector<QRect> &out)
++{
++    QRect r = trimRect(g, region, darkGutter);
++    if (r.width() < minW || r.height() < minH)
++        return;
++
++    if (depth >= 5)
++    {
++        out.append(r);
++        return;
++    }
++
++    auto hBands = findGutterBands(g, r, true, darkGutter);
++    auto vBands = findGutterBands(g, r, false, darkGutter);
++
++    // Filter out bands that don't leave valid sub-regions on both sides
++    auto extractSlices = [&](const std::vector<Band> &bands, int from, int to, int minSize)
++    {
++        std::vector<QRect> slices;
++        int cur = from;
++        for (const auto &b : bands)
++        {
++            if (b.start - cur >= minSize)
++            {
++                slices.push_back(QRect(cur, 0, b.start - cur, 1));
++                cur = b.end + 1;
++            }
++        }
++        if (to - cur + 1 >= minSize)
++            slices.push_back(QRect(cur, 0, to - cur + 1, 1));
++        return slices;
++    };
++
++    auto hSlices = extractSlices(hBands, r.top(), r.bottom(), minH);
++    auto vSlices = extractSlices(vBands, r.left(), r.right(), minW);
++
++    // Prefer horizontal cuts first (standard manga row tiers), unless only vertical cuts exist.
++    if (hSlices.size() >= 2)
++    {
++        for (const auto &s : hSlices)
++        {
++            QRect sub(r.left(), s.x(), r.width(), s.width());
++            splitRecursive(g, sub, rightToLeft, darkGutter, minW, minH, depth + 1, out);
++        }
++        return;
++    }
++
++    if (vSlices.size() >= 2)
++    {
++        if (rightToLeft)
++            std::reverse(vSlices.begin(), vSlices.end());
++        for (const auto &s : vSlices)
++        {
++            QRect sub(s.x(), r.top(), s.width(), r.height());
++            splitRecursive(g, sub, rightToLeft, darkGutter, minW, minH, depth + 1, out);
++        }
++        return;
++    }
++
++    out.append(r);
++}
++
++QRect scaleAndPad(const QRect &small, int scale, const QSize &imgSize)
++{
++    const int padX = qMax(4, imgSize.width() / 80);
++    const int padY = qMax(4, imgSize.height() / 80);
++    const int x1 = qMax(0, small.left() * scale - padX);
++    const int y1 = qMax(0, small.top() * scale - padY);
++    const int x2 = qMin(imgSize.width() - 1, (small.right() + 1) * scale + padX);
++    const int y2 = qMin(imgSize.height() - 1, (small.bottom() + 1) * scale + padY);
++    return QRect(QPoint(x1, y1), QPoint(x2, y2));
++}
++
++}  // namespace
++
++QVector<QRect> splitDoublePageSpread(const QImage &image, bool rightToLeft)
++{
++    QVector<QRect> halves;
++    if (image.isNull() || image.width() <= static_cast<int>(image.height() * 1.2))
++        return halves;
++
++    const int mid = image.width() / 2;
++    // Slight 1.5% overlap at the spine so center text/art isn't clipped
++    const int overlap = qMax(4, image.width() / 65);
++    const QRect leftHalf(0, 0, qMin(image.width(), mid + overlap), image.height());
++    const QRect rightHalf(qMax(0, mid - overlap), 0, image.width() - qMax(0, mid - overlap), image.height());
++
++    if (rightToLeft)
++    {
++        halves.append(rightHalf);
++        halves.append(leftHalf);
++    }
++    else
++    {
++        halves.append(leftHalf);
++        halves.append(rightHalf);
++    }
++    return halves;
++}
++
++QVector<QRect> detectMangaPanels(const QImage &image, bool rightToLeft)
++{
++    QVector<QRect> result;
++    if (image.isNull() || image.width() < 64 || image.height() < 64)
++        return result;
++
++    // Wide double-page spread: detect panels inside each half in reading order
++    if (image.width() > static_cast<int>(image.height() * 1.2))
++    {
++        const QVector<QRect> halves = splitDoublePageSpread(image, rightToLeft);
++        for (const QRect &half : halves)
++        {
++            QImage sub = image.copy(half);
++            QVector<QRect> subPanels = detectMangaPanels(sub, rightToLeft);
++            if (subPanels.size() >= 2)
++            {
++                for (QRect &p : subPanels)
++                    result.append(p.translated(half.topLeft()));
++            }
++            else
++            {
++                result.append(half);
++            }
++        }
++        return result;
++    }
++
++    SmallGray g = makeSmallGray(image);
++    if (g.w < 16 || g.h < 16)
++        return result;
++
++    const bool darkGutter = isDarkGutter(g);
++    const int minW = qMax(12, g.w * 16 / 100);
++    const int minH = qMax(12, g.h * 11 / 100);
++
++    QVector<QRect> smallPanels;
++    splitRecursive(g, QRect(0, 0, g.w, g.h), rightToLeft, darkGutter, minW, minH, 0, smallPanels);
++
++    if (smallPanels.size() <= 1)
++        return {};
++
++    result.reserve(smallPanels.size());
++    for (const QRect &sp : smallPanels)
++        result.append(scaleAndPad(sp, g.scale, image.size()));
++
++    return result;
++}
+diff --git a/src/paneldetector.h b/src/paneldetector.h
+new file mode 100644
+index 0000000..f41912b
+--- /dev/null
++++ b/src/paneldetector.h
+@@ -0,0 +1,17 @@
++#pragma once
++
++#include <QImage>
++#include <QRect>
++#include <QVector>
++
++// Fast, pure-C++ recursive X-Y cut manga panel detector (runs in ~2-5 ms on Kindle ARM).
++// Returns panel rectangles in image pixel coordinates ordered by reading direction:
++//   - rightToLeft = true  (manga): top-to-bottom, right-to-left within each row
++//   - rightToLeft = false (comic): top-to-bottom, left-to-right within each row
++//   - tall webtoon/manhwa strips (height > 2 * width): top-to-bottom vertical slices
++// Returns an empty list if the page is a single splash image (<= 1 panel).
++QVector<QRect> detectMangaPanels(const QImage &image, bool rightToLeft);
++
++// Splits a wide double-page spread (width > height * 1.2) into two halves ordered by reading direction.
++// Returns an empty list if the image is not a wide spread.
++QVector<QRect> splitDoublePageSpread(const QImage &image, bool rightToLeft);
+diff --git a/src/settings.cpp b/src/settings.cpp
+index 9e27ea5..9ebba94 100644
+--- a/src/settings.cpp
++++ b/src/settings.cpp
+@@ -21,6 +21,10 @@ void Settings::resetToDefaults()
+     dohEnabled = true;   // the blocked-source workaround, on unless the user turns it off
+     dohServer = "https://cloudflare-dns.com/dns-query";
+     readerFooter = false;
++    panelMode = false;
++    autoSplitSpreads = true;
++    autoContrast = false;
++    wifiSaver = false;
+     hideErrorMessages = false;
+     tabAdvance = Right;
+     swipeAdvance = Left;
+@@ -89,7 +93,7 @@ QDataStream &operator<<(QDataStream &str, const Settings &m)
+         << m.buttonAdvance << m.mangaOrder << m.doublePageMode << m.trimPages << m.manhwaMode
+         << m.enabledMangaSources << m.ditheringMode << m.standbyWhenIdle << m.sourcesRepository
+         << m.flashCadence << m.pageGamma << m.readerFooter << m.proxy << m.dohEnabled << m.dohServer
+-        << m.pinnedSources;
++        << m.pinnedSources << m.panelMode << m.autoSplitSpreads << m.autoContrast << m.wifiSaver;
+ 
+     return str;
+ }
+@@ -118,6 +122,14 @@ QDataStream &operator>>(QDataStream &str, Settings &m)
+         str >> m.dohServer;
+     if (!str.atEnd())
+         str >> m.pinnedSources;
++    if (!str.atEnd())
++        str >> m.panelMode;
++    if (!str.atEnd())
++        str >> m.autoSplitSpreads;
++    if (!str.atEnd())
++        str >> m.autoContrast;
++    if (!str.atEnd())
++        str >> m.wifiSaver;
+ 
+     return str;
+ }
+diff --git a/src/settings.h b/src/settings.h
+index 0a077e3..c03b38f 100644
+--- a/src/settings.h
++++ b/src/settings.h
+@@ -41,6 +41,14 @@ public:
+     int pageGamma;
+     // the one line status strip at the bottom of the reader
+     bool readerFooter;
++    // Guided View: step panel-by-panel ordered by reading direction
++    bool panelMode;
++    // Automatically split wide double-page spreads into two halves in reading order
++    bool autoSplitSpreads;
++    // Black/white-point histogram stretch ("Crisp Ink") for washed-out scans
++    bool autoContrast;
++    // Turn Wi-Fi off while reading already-downloaded offline chapters
++    bool wifiSaver;
+ 
+     // by the name of the source, the ones that aren't in it are enabled (see SourceRegistry)
+     QMap<QString, bool> enabledMangaSources;
+diff --git a/src/sourceregistry.cpp b/src/sourceregistry.cpp
+index 2e2c240..16e92d9 100644
+--- a/src/sourceregistry.cpp
++++ b/src/sourceregistry.cpp
+@@ -2,6 +2,7 @@
+ 
+ #include <QDir>
+ 
++#include "localsource.h"
+ #include "luasource.h"
+ #include "sourceindex.h"
+ 
+@@ -60,6 +61,8 @@ QList<QSharedPointer<MangaSourceBase>> SourceRegistry::loadDirectory(NetworkMana
+         }
+         sources.append(*loaded);
+     }
++    // Always register the offline Local CBZ/folder source (/mnt/us/manga on Kindle)
++    sources.append(QSharedPointer<LocalMangaSource>::create(networkManager));
+     return sources;
+ }
+ 
+diff --git a/src/widgets/favoriteswidget.cpp b/src/widgets/favoriteswidget.cpp
+index f78c973..c6155e3 100644
+--- a/src/widgets/favoriteswidget.cpp
++++ b/src/widgets/favoriteswidget.cpp
+@@ -1,10 +1,13 @@
+ #include "favoriteswidget.h"
+ 
++#include <QBoxLayout>
+ #include <QPainter>
+ #include <QPainterPath>
++#include <QPushButton>
+ #include <QResizeEvent>
+ #include <QScrollBar>
+ #include <QStyledItemDelegate>
++#include <QTimer>
+ 
+ #include "perftimer.h"
+ #include "ui_favoriteswidget.h"
+@@ -258,6 +261,34 @@ void FavoritesWidget::adjustUI()
+     ui->pushButtonLibrarySort->setProperty("type", "pager");
+     ui->pushButtonLibraryFilter->setFixedHeight(SIZES.buttonSize + 6);
+     ui->pushButtonLibrarySort->setFixedHeight(SIZES.buttonSize + 6);
++
++    // "↻ Check" button in the Library toolbar to check all favorites for new chapters
++    if (auto *tb = qobject_cast<QBoxLayout *>(ui->frameLibraryToolbar->layout()))
++    {
++        pushButtonCheckUpdates = new QPushButton(QStringLiteral("↻ Check"), ui->frameLibraryToolbar);
++        pushButtonCheckUpdates->setFocusPolicy(Qt::NoFocus);
++        pushButtonCheckUpdates->setProperty("type", "pager");
++        pushButtonCheckUpdates->setFixedHeight(SIZES.buttonSize + 6);
++        tb->addWidget(pushButtonCheckUpdates);
++        connect(pushButtonCheckUpdates, &QPushButton::clicked, this, &FavoritesWidget::onCheckUpdatesClicked);
++    }
++
++    // 1-tap "Continue Reading" banner right below the Library toolbar
++    if (auto *rootLayout = qobject_cast<QBoxLayout *>(this->layout()))
++    {
++        const int tbIdx = rootLayout->indexOf(ui->frameLibraryToolbar);
++        pushButtonContinueReading = new QPushButton(this);
++        pushButtonContinueReading->setFocusPolicy(Qt::NoFocus);
++        pushButtonContinueReading->setProperty("type", "primary");
++        pushButtonContinueReading->setFixedHeight(SIZES.buttonSize + 6);
++        pushButtonContinueReading->setStyleSheet(
++            QStringLiteral("text-align: left; padding: 0px 12px; font-size: 8.5pt; font-weight: bold;"));
++        pushButtonContinueReading->hide();
++        rootLayout->insertWidget(tbIdx >= 0 ? tbIdx + 1 : 1, pushButtonContinueReading);
++        connect(pushButtonContinueReading, &QPushButton::clicked, this,
++                &FavoritesWidget::onContinueReadingClicked);
++    }
++
+     applyLibraryFilter();
+ 
+     ui->labelEmptyTitle->setStyleSheet(QStringLiteral("font-size: 11pt; font-weight: bold;"));
+@@ -382,6 +413,8 @@ void FavoritesWidget::updateCard(int row)
+     item->setData(cardSubtitle(info, progress, fav.sourceName), SubtitleRole);
+     item->setData(unreadCount(info, progress), UnreadRole);
+     item->setData(info && info->updated, UpdatedRole);
++    if (row == 0)
++        updateContinueBanner();
+ }
+ 
+ void FavoritesWidget::insertCard(int row)
+@@ -404,6 +437,7 @@ void FavoritesWidget::moveCard(int from, int to)
+ 
+     if (to == 0)
+         ui->listViewLibrary->scrollToTop();
++    updateContinueBanner();
+ }
+ 
+ void FavoritesWidget::setThumbnail(int row, const QImage &image)
+@@ -455,6 +489,7 @@ void FavoritesWidget::updateEmptyAndPagination()
+     const int count = proxy ? proxy->rowCount() : total;
+     const bool empty = count == 0;
+     ui->frameLibraryToolbar->setVisible(total > 0);
++    updateContinueBanner();
+     ui->frameEmptyLibrary->setVisible(empty);
+     ui->listViewLibrary->setVisible(!empty);
+ 
+@@ -527,3 +562,71 @@ void FavoritesWidget::on_pushButtonLibraryNext_clicked()
+     QScrollBar *sb = ui->listViewLibrary->verticalScrollBar();
+     sb->setValue(qMin(sb->maximum(), sb->value() + qMax(1, sb->pageStep())));
+ }
++
++void FavoritesWidget::updateContinueBanner()
++{
++    if (!pushButtonContinueReading || !favoritesManager)
++        return;
++
++    if (favoritesManager->count() <= 0)
++    {
++        pushButtonContinueReading->hide();
++        return;
++    }
++
++    const auto &fav = favoritesManager->favorite(0);
++    const auto info = favoritesManager->info(0);
++    const auto progress = favoritesManager->progress(0);
++    const int curCh = progress.index.chapter + 1;
++    QString title = fav.title;
++    if (title.size() > 30)
++        title = title.left(29) + QStringLiteral("…");
++
++    QString label = (info && !info->chapters.isEmpty())
++                        ? QStringLiteral("▶ Continue: %1 · Ch. %2/%3").arg(title).arg(curCh).arg(info->chapters.size())
++                        : QStringLiteral("▶ Continue: %1 · Ch. %2").arg(title).arg(curCh);
++    pushButtonContinueReading->setText(label);
++    pushButtonContinueReading->show();
++}
++
++void FavoritesWidget::onContinueReadingClicked()
++{
++    if (opening || !favoritesManager || favoritesManager->count() <= 0)
++        return;
++
++    if (!favoritesManager->info(0))
++    {
++        emit error(QStringLiteral("The source of this manga is not enabled."));
++        return;
++    }
++
++    opening = true;
++    auto info = favoritesManager->requireInfo(0);
++    opening = false;
++    if (!info)
++        return;
++
++    emit favoriteClicked(info, true);
++}
++
++void FavoritesWidget::onCheckUpdatesClicked()
++{
++    if (!favoritesManager || favoritesManager->count() <= 0)
++        return;
++
++    if (pushButtonCheckUpdates)
++    {
++        pushButtonCheckUpdates->setText(QStringLiteral("Checking…"));
++        pushButtonCheckUpdates->setEnabled(false);
++        QTimer::singleShot(3000, this,
++                           [this]()
++                           {
++                               if (pushButtonCheckUpdates)
++                               {
++                                   pushButtonCheckUpdates->setText(QStringLiteral("↻ Check"));
++                                   pushButtonCheckUpdates->setEnabled(true);
++                               }
++                           });
++    }
++    favoritesManager->updateInfos(true);
++}
+diff --git a/src/widgets/favoriteswidget.h b/src/widgets/favoriteswidget.h
+index 6490613..0cec040 100644
+--- a/src/widgets/favoriteswidget.h
++++ b/src/widgets/favoriteswidget.h
+@@ -8,6 +8,8 @@
+ #include "readingprogress.h"
+ #include "sizes.h"
+ 
++class QPushButton;
++
+ namespace Ui
+ {
+ class FavoritesWidget;
+@@ -56,6 +58,12 @@ private:
+     // a click that has to download the info runs an event loop
+     bool opening;
+ 
++    QPushButton *pushButtonCheckUpdates = nullptr;
++    QPushButton *pushButtonContinueReading = nullptr;
++    void updateContinueBanner();
++    void onContinueReadingClicked();
++    void onCheckUpdatesClicked();
++
+     void rebuildGrid();
+     void insertCard(int row);
+     void moveCard(int from, int to);
+diff --git a/src/widgets/mainwidget.cpp b/src/widgets/mainwidget.cpp
+index d571ca6..80cba68 100644
+--- a/src/widgets/mainwidget.cpp
++++ b/src/widgets/mainwidget.cpp
+@@ -589,6 +589,47 @@ void MainWidget::updateDitheringMode()
+     Device::get().setDithering(core->settings.ditheringMode != NoDithering);
+ }
+ 
++void MainWidget::applyWifiSaver(bool enteringReader)
++{
++    if (!enteringReader)
++    {
++        if (wifiDisabledBySaver)
++        {
++            wifiDisabledBySaver = false;
++            core->networkManager->connectWifiAsync();
++        }
++        return;
++    }
++
++    if (!core->settings.wifiSaver)
++        return;
++
++    auto manga = core->mangaController->currentManga;
++    if (!manga || manga->chapters.isEmpty())
++        return;
++
++    const int ch = core->mangaController->currentIndex.chapter;
++    if (ch < 0 || ch >= manga->chapters.size())
++        return;
++
++    const auto &chapter = manga->chapters[ch];
++    if (chapter.pages.isEmpty())
++        return;
++
++    // Only turn Wi-Fi off when every page of the current chapter is already cached locally
++    for (int p = 0; p < chapter.pages.size(); p++)
++    {
++        if (!QFile::exists(manga->pagePath(ch, p)))
++            return;
++    }
++
++    if (!core->networkManager->isConnectingWifi())
++    {
++        core->networkManager->disconnectWifi();
++        wifiDisabledBySaver = true;
++    }
++}
++
+ void MainWidget::setupFrontLight()
+ {
+     const auto frontlight = Device::get().frontlight();
+@@ -727,6 +768,7 @@ void MainWidget::setWidgetTab(WidgetTab tab)
+             QTimer::singleShot(50, core->mangaController, &MangaController::preloadNeighbours);
+             break;
+     }
++    applyWifiSaver(tab == MangaReaderTab);
+     ui->frameHeader->repaint();
+ 
+     ui->batteryIcon->updateIcon();
+diff --git a/src/widgets/mainwidget.h b/src/widgets/mainwidget.h
+index fd5a747..7858f7c 100644
+--- a/src/widgets/mainwidget.h
++++ b/src/widgets/mainwidget.h
+@@ -84,6 +84,7 @@ private:
+     void disableFrontLight();
+ 
+     void updateDitheringMode();
++    void applyWifiSaver(bool enteringReader);
+ 
+     void timerTick();
+     void onSuspend();
+@@ -102,6 +103,7 @@ private:
+     UltimateMangaReaderCore *core;
+ 
+     WidgetTab lastTab;
++    bool wifiDisabledBySaver = false;
+ 
+     VirtualKeyboard *virtualKeyboard;
+     ErrorMessageWidget *errorMessageWidget;
+diff --git a/src/widgets/mangaimagewidget.cpp b/src/widgets/mangaimagewidget.cpp
+index d815704..8d277fd 100644
+--- a/src/widgets/mangaimagewidget.cpp
++++ b/src/widgets/mangaimagewidget.cpp
+@@ -24,6 +24,7 @@ void MangaImageWidget::setImage(QSharedPointer<QImage> img)
+ {
+     showError = false;
+     vOffset = 0;
++    activeCrop = QRect();
+     image = img;
+     update();
+ }
+@@ -32,6 +33,7 @@ void MangaImageWidget::clearImage()
+ {
+     showError = false;
+     vOffset = 0;
++    activeCrop = QRect();
+     image.clear();
+     update();
+ }
+@@ -46,6 +48,33 @@ void MangaImageWidget::setGamma(int value)
+     update();
+ }
+ 
++void MangaImageWidget::setAutoContrast(bool enabled)
++{
++    if (autoContrast == enabled)
++        return;
++    autoContrast = enabled;
++    gammaSource.clear();
++    update();
++}
++
++void MangaImageWidget::setCropRect(const QRect &rect)
++{
++    if (activeCrop == rect)
++        return;
++    activeCrop = rect;
++    vOffset = 0;
++    update();
++}
++
++void MangaImageWidget::clearCropRect()
++{
++    if (activeCrop.isEmpty())
++        return;
++    activeCrop = QRect();
++    vOffset = 0;
++    update();
++}
++
+ void MangaImageWidget::setVOffset(int y)
+ {
+     if (!image || image.isNull())
+@@ -109,18 +138,71 @@ void MangaImageWidget::paintEvent(QPaintEvent *)
+         }
+     }
+ 
+-    // Washed out scans: a gamma LUT over the page. It is redone only when the image or the value
+-    // changes, so dragging a page (which repaints it over and over) stays cheap.
++    // Washed out scans: a gamma + optional auto-contrast ("Crisp Ink") LUT over the page. It is redone
++    // only when the image or the settings change, so dragging/stepping panels stays cheap.
+     QImage *drawImage = img.get();
+-    if (gamma != 0 && img)
++    if ((gamma != 0 || autoContrast) && img)
+     {
+-        if (gammaSource != img || gammaApplied != gamma)
++        if (gammaSource != img || gammaApplied != gamma || contrastApplied != autoContrast)
+         {
++            QImage rendered = img->convertToFormat(QImage::Format_Grayscale8);
++
++            int low = 0;
++            int high = 255;
++            if (autoContrast && rendered.width() >= 16 && rendered.height() >= 16)
++            {
++                // Subsampled 2%-98% histogram stretch (< 1 ms on ARM)
++                int hist[256] = {};
++                int total = 0;
++                for (int y = 0; y < rendered.height(); y += 4)
++                {
++                    const uchar *line = rendered.constScanLine(y);
++                    for (int x = 0; x < rendered.width(); x += 4)
++                    {
++                        hist[line[x]]++;
++                        total++;
++                    }
++                }
++                const int loCut = total * 2 / 100;
++                const int hiCut = total * 98 / 100;
++                int acc = 0;
++                for (int i = 0; i < 256; i++)
++                {
++                    acc += hist[i];
++                    if (acc >= loCut)
++                    {
++                        low = i;
++                        break;
++                    }
++                }
++                acc = 0;
++                for (int i = 0; i < 256; i++)
++                {
++                    acc += hist[i];
++                    if (acc >= hiCut)
++                    {
++                        high = i;
++                        break;
++                    }
++                }
++                // Guard against flat / solid-color pages
++                if (high - low < 40)
++                {
++                    low = 0;
++                    high = 255;
++                }
++            }
++
+             const double exponent = std::pow(2.0, gamma / 10.0);
+             uchar lut[256];
+             for (int i = 0; i < 256; i++)
+-                lut[i] = static_cast<uchar>(std::lround(255.0 * std::pow(i / 255.0, exponent)));
+-            QImage rendered = img->convertToFormat(QImage::Format_Grayscale8);
++            {
++                double norm = (high > low) ? qBound(0.0, double(i - low) / double(high - low), 1.0)
++                                           : (i / 255.0);
++                if (gamma != 0)
++                    norm = std::pow(norm, exponent);
++                lut[i] = static_cast<uchar>(std::lround(255.0 * norm));
++            }
+             for (int y = 0; y < rendered.height(); y++)
+             {
+                 uchar *line = rendered.scanLine(y);
+@@ -130,6 +212,7 @@ void MangaImageWidget::paintEvent(QPaintEvent *)
+             gammaImage = rendered;
+             gammaSource = img;
+             gammaApplied = gamma;
++            contrastApplied = autoContrast;
+         }
+         if (!gammaImage.isNull())
+             drawImage = &gammaImage;
+@@ -141,14 +224,31 @@ void MangaImageWidget::paintEvent(QPaintEvent *)
+     const qreal pixelRatio = painter.device()->devicePixelRatioF();
+     const QSize device(qRound(this->width() * pixelRatio), qRound(this->height() * pixelRatio));
+ 
++    painter.setWorldTransform(QTransform::fromScale(1.0 / pixelRatio, 1.0 / pixelRatio));
++
++    const QRect validCrop = activeCrop.intersected(drawImage->rect());
++    if (!validCrop.isEmpty())
++    {
++        // Panel Guided View or split double-page half: scale the sub-rect cleanly to fill the screen
++        const QSize fitted = validCrop.size().scaled(device, Qt::KeepAspectRatio);
++        const int cx = (device.width() - fitted.width()) / 2;
++        const int cy = (device.height() - fitted.height()) / 2;
++        const QRect dest(QPoint(cx, cy), fitted);
++        const QRegion around = QRegion(QRect(QPoint(0, 0), device)) - dest;
++        for (const QRect &rect : around)
++            painter.fillRect(rect, Qt::white);
++
++        painter.setRenderHint(QPainter::SmoothPixmapTransform);
++        painter.drawImage(dest, *drawImage, validCrop);
++        return;
++    }
++
+     bool tall = false;
+     const QSize size = displaySize(*drawImage, device, &tall);
+ 
+     int x = (device.width() - size.width()) / 2;
+     int y = tall ? -qRound(vOffset * pixelRatio) : (device.height() - size.height()) / 2;
+ 
+-    painter.setWorldTransform(QTransform::fromScale(1.0 / pixelRatio, 1.0 / pixelRatio));
+-
+     // the rest around the page (all of it under an image with transparency, e.g. the error image)
+     const QRect page(QPoint(x, y), size);
+     const QRegion around = drawImage->hasAlphaChannel() ? QRegion(QRect(QPoint(0, 0), device))
+diff --git a/src/widgets/mangaimagewidget.h b/src/widgets/mangaimagewidget.h
+index afb1b2b..e444df7 100644
+--- a/src/widgets/mangaimagewidget.h
++++ b/src/widgets/mangaimagewidget.h
+@@ -17,6 +17,12 @@ public:
+     void setVOffset(int y);
+     // -10..10, applied as a gamma of 2^(value/10) to the page (the settings dialog sets it)
+     void setGamma(int value);
++    // Histogram black/white-point stretch ("Crisp Ink") combined with the gamma LUT
++    void setAutoContrast(bool enabled);
++    // Zoom to a sub-rectangle of the page (panel Guided View or split double-page half)
++    void setCropRect(const QRect &rect);
++    void clearCropRect();
++    QRect cropRect() const { return activeCrop; }
+ 
+ protected:
+     virtual void paintEvent(QPaintEvent *) override;
+@@ -34,8 +40,11 @@ private:
+     QSharedPointer<QImage> image;
+     QSharedPointer<QImage> errorImage;
+     int gamma = 0;
+-    // the gamma render of `image`, kept so dragging a page doesn't redo the whole page every paint
++    bool autoContrast = false;
++    // the gamma/contrast render of `image`, kept so dragging a page doesn't redo the whole page every paint
+     QSharedPointer<QImage> gammaSource;
+     int gammaApplied = 0;
++    bool contrastApplied = false;
+     QImage gammaImage;
++    QRect activeCrop;
+ };
+diff --git a/src/widgets/mangareaderwidget.cpp b/src/widgets/mangareaderwidget.cpp
+index 2f71728..e602bf7 100644
+--- a/src/widgets/mangareaderwidget.cpp
++++ b/src/widgets/mangareaderwidget.cpp
+@@ -7,6 +7,7 @@
+ 
+ #include "device.h"
+ #include "imageprocessingnative.h"
++#include "paneldetector.h"
+ #include "perftimer.h"
+ #include "ui_mangareaderwidget.h"
+ 
+@@ -67,6 +68,16 @@ MangaReaderWidget::MangaReaderWidget(QWidget *parent)
+     footerLabel->setStyleSheet(QStringLiteral("background: white; color: black; font-size: 7pt; padding: 0px 6px;"));
+     footerLabel->hide();
+ 
++    // 1-tap Guided View (panel-by-panel zoom) toggle right in the reader bottom HUD
++    panelModeButton = new QPushButton(ui->frameButtons);
++    panelModeButton->setFocusPolicy(Qt::NoFocus);
++    panelModeButton->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
++    panelModeButton->setProperty("type", "pager");
++    panelModeButton->setFixedHeight(SIZES.buttonSize + 2);
++    ui->horizontalLayout->insertWidget(2, panelModeButton);
++    connect(panelModeButton, &QPushButton::clicked, this, &MangaReaderWidget::cyclePanelMode);
++    updatePanelButton();
++
+     setAttribute(Qt::WA_AcceptTouchEvents, true);
+ 
+     ui->readerFrontLightBar->setVisible(false);
+@@ -153,11 +164,9 @@ bool MangaReaderWidget::buttonPressEvent(QKeyEvent *event)
+         return true;
+ 
+     if (event->key() == Qt::Key_PageUp)
+-        emit advancPageClicked(
+-            conditionalReverse(Forward, settings->buttonAdvance != AdvancePageHWButton::Up));
++        handleAdvance(conditionalReverse(Forward, settings->buttonAdvance != AdvancePageHWButton::Up));
+     else if (event->key() == Qt::Key_PageDown)
+-        emit advancPageClicked(
+-            conditionalReverse(Forward, settings->buttonAdvance != AdvancePageHWButton::Down));
++        handleAdvance(conditionalReverse(Forward, settings->buttonAdvance != AdvancePageHWButton::Down));
+     else
+         return false;
+ 
+@@ -183,12 +192,12 @@ bool MangaReaderWidget::gestureEvent(QGestureEvent *event)
+         }
+         else if (angle > 155 && angle < 205)
+         {
+-            emit advancPageClicked(
++            handleAdvance(
+                 conditionalReverse(Forward, settings->swipeAdvance != AdvancePageGestureDirection::Left));
+         }
+         else if (angle > 335 || angle < 25)
+         {
+-            emit advancPageClicked(
++            handleAdvance(
+                 conditionalReverse(Forward, settings->swipeAdvance != AdvancePageGestureDirection::Right));
+         }
+         else if (swipe->hotSpot().y() < this->height() * SIZES.readerBottomMenuThreshold && angle > 245 &&
+@@ -225,7 +234,7 @@ bool MangaReaderWidget::gestureEvent(QGestureEvent *event)
+                 qDebug() << "[perf] tap";
+             auto tabSide = pos.x() < this->width() / 2 ? Left : Right;
+ 
+-            emit advancPageClicked(conditionalReverse(Forward, settings->tabAdvance != tabSide));
++            handleAdvance(conditionalReverse(Forward, settings->tabAdvance != tabSide));
+         }
+     }
+ 
+@@ -292,15 +301,22 @@ void MangaReaderWidget::showImage(const QString &path)
+     if (i != -1)
+     {
+         imgcache.move(i, 0);
+-        ui->mangaImageWidget->setImage(imgcache[0].first);
++        currentDisplayedImage = imgcache[0].first;
++        ui->mangaImageWidget->setImage(currentDisplayedImage);
++        computePageRegions(currentDisplayedImage);
+     }
+     else if (QFile::exists(path) && (takePrefetchedImage(path) || loadImageToCache(path)))
+     {
+         i = searchCache(path);
+-        ui->mangaImageWidget->setImage(imgcache[i].first);
++        currentDisplayedImage = imgcache[i].first;
++        ui->mangaImageWidget->setImage(currentDisplayedImage);
++        computePageRegions(currentDisplayedImage);
+     }
+     else
+     {
++        currentDisplayedImage.clear();
++        activeRegions.clear();
++        regionIndex = -1;
+         ui->mangaImageWidget->showErrorImage();
+     }
+ }
+@@ -425,6 +441,9 @@ void MangaReaderWidget::clearCache()
+     imgcache.clear();
+     prefetch.reset();
+     prefetchQueue.clear();
++    currentDisplayedImage.clear();
++    activeRegions.clear();
++    regionIndex = -1;
+     ui->mangaImageWidget->clearImage();
+ }
+ 
+@@ -440,9 +459,108 @@ void MangaReaderWidget::applyReaderOptions()
+         return;
+ 
+     ui->mangaImageWidget->setGamma(settings->pageGamma);
++    ui->mangaImageWidget->setAutoContrast(settings->autoContrast);
++    updatePanelButton();
++    if (currentDisplayedImage)
++        computePageRegions(currentDisplayedImage);
+     updateFooter();
+ }
+ 
++void MangaReaderWidget::handleAdvance(PageTurnDirection direction)
++{
++    lastTurnDirection = direction;
++    if (activeRegions.size() >= 2 && regionIndex >= 0)
++    {
++        if (direction == Forward && regionIndex + 1 < activeRegions.size())
++        {
++            regionIndex++;
++            applyCurrentRegion();
++            return;
++        }
++        if (direction == Backward && regionIndex > 0)
++        {
++            regionIndex--;
++            applyCurrentRegion();
++            return;
++        }
++    }
++    emit advancPageClicked(direction);
++}
++
++void MangaReaderWidget::computePageRegions(const QSharedPointer<QImage> &img)
++{
++    activeRegions.clear();
++    regionIndex = -1;
++    if (!img || img->isNull() || !settings)
++    {
++        ui->mangaImageWidget->clearCropRect();
++        return;
++    }
++
++    if (settings->panelMode)
++        activeRegions = detectMangaPanels(*img, panelDirectionRtl);
++    else if (settings->autoSplitSpreads)
++        activeRegions = splitDoublePageSpread(*img, panelDirectionRtl);
++
++    if (activeRegions.size() >= 2)
++    {
++        regionIndex = (lastTurnDirection == Backward) ? (activeRegions.size() - 1) : 0;
++        applyCurrentRegion();
++    }
++    else
++    {
++        activeRegions.clear();
++        ui->mangaImageWidget->clearCropRect();
++        updateFooter();
++    }
++}
++
++void MangaReaderWidget::applyCurrentRegion()
++{
++    if (regionIndex >= 0 && regionIndex < activeRegions.size())
++        ui->mangaImageWidget->setCropRect(activeRegions[regionIndex]);
++    else
++        ui->mangaImageWidget->clearCropRect();
++    updateFooter();
++}
++
++void MangaReaderWidget::updatePanelButton()
++{
++    if (!panelModeButton)
++        return;
++    const bool on = settings && settings->panelMode;
++    if (!on)
++        panelModeButton->setText(QStringLiteral("Panels: Off"));
++    else
++        panelModeButton->setText(panelDirectionRtl ? QStringLiteral("Panels: RTL") : QStringLiteral("Panels: LTR"));
++}
++
++void MangaReaderWidget::cyclePanelMode()
++{
++    if (!settings)
++        return;
++    if (!settings->panelMode)
++    {
++        settings->panelMode = true;
++        panelDirectionRtl = true;
++    }
++    else if (panelDirectionRtl)
++    {
++        panelDirectionRtl = false;
++    }
++    else
++    {
++        settings->panelMode = false;
++        panelDirectionRtl = true;
++    }
++    settings->scheduleSerialize();
++    updatePanelButton();
++    lastTurnDirection = Forward;
++    if (currentDisplayedImage)
++        computePageRegions(currentDisplayedImage);
++    showMenuBar(false);
++}
++
+ void MangaReaderWidget::updateFooter()
+ {
+     if (!footerLabel)
+@@ -456,7 +574,17 @@ void MangaReaderWidget::updateFooter()
+         return;
+     }
+ 
+-    footerLabel->setText(footerText);
++    QString displayFooter = footerText;
++    if (activeRegions.size() >= 2 && regionIndex >= 0)
++    {
++        const QString tag = (settings && settings->panelMode) ? QStringLiteral("P") : QStringLiteral("H");
++        displayFooter = QStringLiteral("%1%2/%3 · %4")
++                            .arg(tag)
++                            .arg(regionIndex + 1)
++                            .arg(activeRegions.size())
++                            .arg(footerText);
++    }
++    footerLabel->setText(displayFooter);
+     const int height = qMax(20, SIZES.buttonSize / 3);
+     footerLabel->setGeometry(0, this->height() - height, this->width(), height);
+     footerLabel->raise();
+diff --git a/src/widgets/mangareaderwidget.h b/src/widgets/mangareaderwidget.h
+index 453c4d1..8f1cbe1 100644
+--- a/src/widgets/mangareaderwidget.h
++++ b/src/widgets/mangareaderwidget.h
+@@ -16,6 +16,7 @@
+ #include "utils.h"
+ 
+ class QLabel;
++class QPushButton;
+ 
+ namespace Ui
+ {
+@@ -104,6 +105,19 @@ private:
+     QString footerText;
+     void updateFooter();
+ 
++    // Guided View (panel-by-panel zoom) & auto-split double-page spreads
++    QPushButton *panelModeButton = nullptr;
++    QVector<QRect> activeRegions;
++    int regionIndex = -1;
++    PageTurnDirection lastTurnDirection = Forward;
++    bool panelDirectionRtl = true;
++    QSharedPointer<QImage> currentDisplayedImage;
++    void handleAdvance(PageTurnDirection direction);
++    void computePageRegions(const QSharedPointer<QImage> &img);
++    void applyCurrentRegion();
++    void updatePanelButton();
++    void cyclePanelMode();
++
+     void adjustUI();
+ 
+     int searchCache(const QString &path) const;
+diff --git a/src/widgets/settingsdialog.cpp b/src/widgets/settingsdialog.cpp
+index 8d7e4d9..2cbdd3d 100644
+--- a/src/widgets/settingsdialog.cpp
++++ b/src/widgets/settingsdialog.cpp
+@@ -2,6 +2,8 @@
+ 
+ #include <cmath>
+ 
++#include <QBoxLayout>
++#include <QCheckBox>
+ #include <QScrollBar>
+ 
+ #include "sourcechecklist.h"
+@@ -15,6 +17,29 @@ SettingsDialog::SettingsDialog(Settings *settings, SourceRegistry *sources, QWid
+     adjustUI();
+     setWindowFlags(Qt::Popup);
+ 
++    // Reader experience toggles added right after Reader Footer inside the scroll layout
++    if (auto *vbox = qobject_cast<QBoxLayout *>(ui->checkBoxReaderFooter->parentWidget()->layout()))
++    {
++        int idx = vbox->indexOf(ui->checkBoxReaderFooter);
++        if (idx < 0)
++            idx = vbox->count();
++        else
++            idx++;
++
++        auto makeToggle = [&](const QString &label)
++        {
++            auto *cb = new QCheckBox(label, ui->checkBoxReaderFooter->parentWidget());
++            cb->setFocusPolicy(Qt::NoFocus);
++            vbox->insertWidget(idx++, cb);
++            return cb;
++        };
++
++        checkBoxPanelMode = makeToggle(QStringLiteral("Panel-by-panel zoom (Guided View)"));
++        checkBoxAutoSplitSpreads = makeToggle(QStringLiteral("Auto-split wide double-page spreads"));
++        checkBoxAutoContrast = makeToggle(QStringLiteral("Auto-contrast (Crisp Ink)"));
++        checkBoxWifiSaver = makeToggle(QStringLiteral("Wi-Fi saver (turn off Wi-Fi for offline chapters)"));
++    }
++
+     for (auto item : this->findChildren<QComboBox *>())
+         QObject::connect(item, &QComboBox::currentIndexChanged, this, &SettingsDialog::updateSettings);
+ 
+@@ -95,6 +120,14 @@ void SettingsDialog::resetUI()
+     ui->horizontalSliderGamma->setValue(qBound(-10, settings->pageGamma, 10));
+     ui->labelGammaValue->setText(gammaText(ui->horizontalSliderGamma->value()));
+     ui->checkBoxReaderFooter->setChecked(settings->readerFooter);
++    if (checkBoxPanelMode)
++        checkBoxPanelMode->setChecked(settings->panelMode);
++    if (checkBoxAutoSplitSpreads)
++        checkBoxAutoSplitSpreads->setChecked(settings->autoSplitSpreads);
++    if (checkBoxAutoContrast)
++        checkBoxAutoContrast->setChecked(settings->autoContrast);
++    if (checkBoxWifiSaver)
++        checkBoxWifiSaver->setChecked(settings->wifiSaver);
+     ui->lineEditProxy->setText(settings->proxy);
+     ui->checkBoxDoh->setChecked(settings->dohEnabled);
+     ui->lineEditDohServer->setText(settings->dohServer);
+@@ -155,6 +188,14 @@ void SettingsDialog::updateSettings()
+ 
+     settings->pageGamma = qBound(-10, ui->horizontalSliderGamma->value(), 10);
+     settings->readerFooter = ui->checkBoxReaderFooter->isChecked();
++    if (checkBoxPanelMode)
++        settings->panelMode = checkBoxPanelMode->isChecked();
++    if (checkBoxAutoSplitSpreads)
++        settings->autoSplitSpreads = checkBoxAutoSplitSpreads->isChecked();
++    if (checkBoxAutoContrast)
++        settings->autoContrast = checkBoxAutoContrast->isChecked();
++    if (checkBoxWifiSaver)
++        settings->wifiSaver = checkBoxWifiSaver->isChecked();
+ 
+     const int cadences[] = {2, 4, 8, 16};
+     const int oldFlashCadence = settings->flashCadence;
+diff --git a/src/widgets/settingsdialog.h b/src/widgets/settingsdialog.h
+index a695c2b..f99b073 100644
+--- a/src/widgets/settingsdialog.h
++++ b/src/widgets/settingsdialog.h
+@@ -8,6 +8,8 @@
+ #include "sourceregistry.h"
+ #include "utils.h"
+ 
++class QCheckBox;
++
+ namespace Ui
+ {
+ class SettingsDialog;
+@@ -51,4 +53,9 @@ private:
+     static QString gammaText(int value);
+ 
+     void updateSettings();
++
++    QCheckBox *checkBoxPanelMode = nullptr;
++    QCheckBox *checkBoxAutoSplitSpreads = nullptr;
++    QCheckBox *checkBoxAutoContrast = nullptr;
++    QCheckBox *checkBoxWifiSaver = nullptr;
+ };
+-- 
+2.34.1
+

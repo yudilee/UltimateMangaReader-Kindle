@@ -133,8 +133,15 @@ diag() {
 
 # --- the Amazon UI stopped: everything below rebuilds what dies with it -------------------------
 
-FL_NODE=/sys/class/backlight/fp9966-bl0/brightness
-FL_MAX_NODE=/sys/class/backlight/fp9966-bl0/max_brightness
+FL_NODE=
+FL_MAX_NODE=
+for _bl in fp9966-bl0 fp9967-bl0 max77696-bl bl; do
+    if [ -e "/sys/class/backlight/$_bl/brightness" ]; then
+        FL_NODE="/sys/class/backlight/$_bl/brightness"
+        FL_MAX_NODE="/sys/class/backlight/$_bl/max_brightness"
+        break
+    fi
+done
 
 restore_light() {
     [ -w "$FL_NODE" ] || return 0
@@ -237,9 +244,20 @@ trap restore_ui EXIT INT TERM
 export LD_LIBRARY_PATH="$BASE/qt/lib:$BASE/lib"
 export QT_PLUGIN_PATH="$BASE/plugins"
 export QT_QPA_PLATFORM_PLUGIN_PATH="$BASE/plugins/platforms"
-# logicaldpitarget=150 gives an exact 2.0x devicePixelRatio on the 300 DPI PW5 (618x824 logical
-# viewport instead of the cramped 444x593 at 108), while manga pages still render at full 1236x1648.
-export QT_QPA_PLATFORM=kindle:debug:logicaldpitarget=150
+# Auto-select logicaldpitarget for different Kindle screen sizes/DPIs:
+#   PW5/PW6/Scribe (300 DPI, >= 1200 px wide) -> 150 (exact 2.0x DPR, 618x824 logical on PW5)
+#   Basic/PW4 (300 DPI, ~1072 px wide)        -> 145
+#   Lower-res models (<= 800 px wide)         -> 120
+# Manga pages always render at full physical framebuffer resolution.
+_fb_w=$(cut -d, -f1 /sys/class/graphics/fb0/virtual_size 2>/dev/null)
+if [ -n "$_fb_w" ] && [ "$_fb_w" -le 800 ] 2>/dev/null; then
+    _dpi_target=120
+elif [ -n "$_fb_w" ] && [ "$_fb_w" -lt 1200 ] 2>/dev/null; then
+    _dpi_target=145
+else
+    _dpi_target=150
+fi
+export QT_QPA_PLATFORM="kindle:debug:logicaldpitarget=${UMR_DPI_TARGET:-$_dpi_target}"
 export QT_QPA_FONTDIR="$BASE/fonts"
 export SSL_CERT_FILE="$BASE/certs/cacert.pem"
 # Timestamps in every line of umr.log: the interesting part of a run is always the order and the

@@ -17,6 +17,21 @@ mkdir -p "$stage/extensions" "$stage/documents"
 cp -a "$SRC/extensions/umr" "$stage/extensions/umr"
 rm -rf "$stage/extensions/umr/bin/cache" "$stage/extensions/umr/bin/screensavers"
 rm -f "$stage/extensions/umr/umr.log"* "$stage/extensions/umr/bin/dump"*
+rm -f "$stage/extensions/umr/bin/sources/.git"
+
+# FAT32 has no symlinks so deploy-umr.sh keeps both SONAME copies (libFoo.so.6) and full-version
+# copies (libFoo.so.6.12.1). ld.so only loads the SONAME, so drop the unused full-version duplicates
+# when the matching SONAME exists (cuts the release zip roughly in half: ~45 MB -> ~24 MB).
+for dir in "$stage/extensions/umr/qt/lib" "$stage/extensions/umr/lib"; do
+    [ -d "$dir" ] || continue
+    for full in "$dir"/*.so.*.*; do
+        [ -f "$full" ] || continue
+        soname=$(echo "$full" | sed -E 's/(\.so\.[0-9]+)\..*$/\1/')
+        if [ "$full" != "$soname" ] && [ -f "$soname" ]; then
+            rm -f "$full"
+        fi
+    done
+done
 
 # the library tile: the Kindle shows these as a book that runs the app
 if [ -f "$SRC/documents/umr.sh" ]; then
