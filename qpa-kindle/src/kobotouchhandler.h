@@ -44,6 +44,8 @@ class KoboTouchHandler : public QObject
 {
     Q_OBJECT
 
+    static void (*s_screenshotCallback)();
+
 public:
     // fd: an already opened (non-blocking) fd for devicePath, or -1 to open it here
     KoboTouchHandler(const QString &devicePath, int fd, const KoboTouchSettings &settings,
@@ -54,6 +56,11 @@ public:
     ~KoboTouchHandler();
 
     static KoboTouchCapabilities queryCapabilities(int fd);
+
+    // The app registers a callback here: it is called when the Kindle's screenshot gesture (two
+    // fingers on opposite corners) is seen. The framework never gets the touch while the panel is
+    // read here, so the gesture is detected in this layer.
+    static void setScreenshotCallback(void (*callback)());
 
     bool isValid() const { return m_fd >= 0; }
     QString devicePath() const { return m_devicePath; }
@@ -106,6 +113,8 @@ private:
     void switchProtocol(KoboTouchProtocol protocol, const char *reason);
 
     bool isEffectivelyDown(const Contact &c) const;
+    void checkScreenshotGesture();
+    bool m_screenshotFired = false;
     QPointF transform(int rawX, int rawY) const;
     QRectF screenGeometry() const;
 

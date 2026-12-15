@@ -1,0 +1,149 @@
+From 1f2af2c7afc37c131c222c50ae383ce6638c92b1 Mon Sep 17 00:00:00 2001
+From: yudilee <yudi@hartonomotor-group.com>
+Date: Tue, 15 Dec 2026 12:58:44 +0700
+Subject: [PATCH] Screenshot from the More menu
+
+The Kindle's two-finger screenshot gesture belongs to the framework, which receives no touch while the
+reader owns the panel, so nothing happened in UMR. The menu now has Screenshot: it grabs our own
+window and writes it to /mnt/us/screenshots/umr-<date>-<time>.png, the folder the Amazon UI uses, so
+it shows up in the library like a normal screenshot.
+---
+ src/widgets/mainwidget.cpp | 21 +++++++++++++++++++++
+ src/widgets/mainwidget.h   |  1 +
+ src/widgets/menudialog.cpp |  7 +++++++
+ src/widgets/menudialog.h   |  7 ++++++-
+ src/widgets/menudialog.ui  | 10 ++++++++++
+ 5 files changed, 45 insertions(+), 1 deletion(-)
+
+diff --git a/src/widgets/mainwidget.cpp b/src/widgets/mainwidget.cpp
+index a6eb48a..f7f6639 100644
+--- a/src/widgets/mainwidget.cpp
++++ b/src/widgets/mainwidget.cpp
+@@ -848,12 +848,33 @@ void MainWidget::menuDialogButtonPressed(MenuButton button)
+         case UpdateMangaListsButton:
+             updateMangaListsDialog->open();
+             break;
++        case ScreenshotButton:
++            takeScreenshot();
++            break;
+         case AboutButton:
+             aboutDialog->open();
+             break;
+     }
+ }
+ 
++void MainWidget::takeScreenshot()
++{
++    // The Kindle's screenshot gesture is handled by the framework, which gets no touch events while
++    // the reader owns the panel. Grab our own window instead and save it where the framework keeps
++    // its screenshots, so it shows up in the library like the others.
++    const QString dir = QStringLiteral("/mnt/us/screenshots");
++    QDir().mkpath(dir);
++    const QString path = QStringLiteral("%1/umr-%2.png")
++                             .arg(dir, QDateTime::currentDateTime().toString(QStringLiteral("yyyyMMdd-HHmmss")));
++    if (!grab().save(path, "PNG"))
++    {
++        showErrorMessage(QStringLiteral("Couldn't save the screenshot to %1").arg(path));
++        return;
++    }
++    qDebug() << "Screenshot saved:" << path;
++    showErrorMessage(QStringLiteral("Screenshot saved: %1").arg(path));
++}
++
+ void MainWidget::on_toolButtonWifiIcon_clicked()
+ {
+     // checks the connection in the background, while connected the dialog only shows up if it got lost
+diff --git a/src/widgets/mainwidget.h b/src/widgets/mainwidget.h
+index 2da720e..06121a9 100644
+--- a/src/widgets/mainwidget.h
++++ b/src/widgets/mainwidget.h
+@@ -59,6 +59,7 @@ private slots:
+     void on_toolButtonMenu_clicked();
+ 
+     void menuDialogButtonPressed(MenuButton button);
++    void takeScreenshot();
+ 
+     void on_toolButtonWifiIcon_clicked();
+ 
+diff --git a/src/widgets/menudialog.cpp b/src/widgets/menudialog.cpp
+index 56dcfc2..c1471e8 100644
+--- a/src/widgets/menudialog.cpp
++++ b/src/widgets/menudialog.cpp
+@@ -15,12 +15,14 @@ MenuDialog::MenuDialog(QWidget *parent) : QDialog(parent), ui(new Ui::MenuDialog
+     ui->pushButtonSettings->setFixedHeight(SIZES.buttonSize);
+     ui->pushButtonClearDownloads->setFixedHeight(SIZES.buttonSize);
+     ui->pushButtonUpdateMangaList->setFixedHeight(SIZES.buttonSize);
++    ui->pushButtonScreenshot->setFixedHeight(SIZES.buttonSize);
+     ui->pushButtonAbout->setFixedHeight(SIZES.buttonSize);
+ 
+     ui->pushButtonExit->setProperty("type", "borderless");
+     ui->pushButtonSettings->setProperty("type", "borderless");
+     ui->pushButtonClearDownloads->setProperty("type", "borderless");
+     ui->pushButtonUpdateMangaList->setProperty("type", "borderless");
++    ui->pushButtonScreenshot->setProperty("type", "borderless");
+     ui->pushButtonAbout->setProperty("type", "borderless");
+ }
+ 
+@@ -54,6 +56,11 @@ void MenuDialog::on_pushButtonUpdateMangaList_clicked()
+     done(UpdateMangaListsButton);
+ }
+ 
++void MenuDialog::on_pushButtonScreenshot_clicked()
++{
++    emit screenshotClicked();
++}
++
+ void MenuDialog::on_pushButtonAbout_clicked()
+ {
+     done(AboutButton);
+diff --git a/src/widgets/menudialog.h b/src/widgets/menudialog.h
+index 4d56ca2..b56e095 100644
+--- a/src/widgets/menudialog.h
++++ b/src/widgets/menudialog.h
+@@ -10,7 +10,8 @@ enum MenuButton
+     SettingsButton,
+     ClearDownloadsButton,
+     AboutButton,
+-    UpdateMangaListsButton
++    UpdateMangaListsButton,
++    ScreenshotButton
+ };
+ 
+ namespace Ui
+@@ -33,8 +34,12 @@ private slots:
+     void on_pushButtonClearDownloads_clicked();
+     void on_pushButtonUpdateMangaList_clicked();
+ 
++    void on_pushButtonScreenshot_clicked();
+     void on_pushButtonAbout_clicked();
+ 
++signals:
++    void screenshotClicked();
++
+ private:
+     Ui::MenuDialog *ui;
+ };
+diff --git a/src/widgets/menudialog.ui b/src/widgets/menudialog.ui
+index 802588c..1d404b5 100644
+--- a/src/widgets/menudialog.ui
++++ b/src/widgets/menudialog.ui
+@@ -166,6 +166,16 @@
+      </property>
+     </widget>
+    </item>
++   <item>
++    <widget class="QPushButton" name="pushButtonScreenshot">
++     <property name="focusPolicy">
++      <enum>Qt::NoFocus</enum>
++     </property>
++     <property name="text">
++      <string>Screenshot</string>
++     </property>
++    </widget>
++   </item>
+    <item>
+     <widget class="QPushButton" name="pushButtonAbout">
+      <property name="focusPolicy">
+-- 
+2.34.1
+

@@ -42,6 +42,8 @@ static constexpr TouchPointState PointMoved = QEventPoint::State::Updated;
 static constexpr TouchPointState PointStationary = QEventPoint::State::Stationary;
 static constexpr TouchPointState PointReleased = QEventPoint::State::Released;
 #else
+void (*KoboTouchHandler::s_screenshotCallback)() = nullptr;
+
 using TouchPointState = Qt::TouchPointState;
 static constexpr TouchPointState PointPressed = Qt::TouchPointPressed;
 static constexpr TouchPointState PointMoved = Qt::TouchPointMoved;
@@ -66,6 +68,46 @@ static const char *protocolName(KoboTouchProtocol protocol)
             return "legacy";
     }
     return "?";
+}
+
+void KoboTouchHandler::setScreenshotCallback(void (*callback)())
+{
+    s_screenshotCallback = callback;
+}
+
+void KoboTouchHandler::checkScreenshotGesture()
+{
+    if (!s_screenshotCallback)
+        return;
+
+    QPointF down[2];
+    int count = 0;
+    for (const Contact &c : std::as_const(m_contacts))
+    {
+        if (!isEffectivelyDown(c) || !c.reportedDown)
+            continue;
+        if (count < 2)
+            down[count] = c.lastPos;
+        count++;
+    }
+
+    bool gesture = false;
+    if (count == 2)
+    {
+        const auto near = [](const QPointF &p, qreal x, qreal y)
+        { return qAbs(p.x() - x) < 0.12 && qAbs(p.y() - y) < 0.12; };
+        gesture = (near(down[0], 0, 0) && near(down[1], 1, 1)) || (near(down[0], 1, 0) && near(down[1], 0, 1));
+    }
+
+    if (gesture && !m_screenshotFired)
+    {
+        m_screenshotFired = true;
+        s_screenshotCallback();
+    }
+    else if (!gesture)
+    {
+        m_screenshotFired = false;
+    }
 }
 
 KoboTouchHandler::KoboTouchHandler(const QString &devicePath, int fd, const KoboTouchSettings &settings,
@@ -743,6 +785,9 @@ void KoboTouchHandler::commitFrame()
 
         c.moved = false;
     }
+
+    // the two-finger screenshot gesture of the framework, which never sees the touch here
+    checkScreenshotGesture();
 
     for (int tool = 0; tool < ToolCount; tool++)
     {

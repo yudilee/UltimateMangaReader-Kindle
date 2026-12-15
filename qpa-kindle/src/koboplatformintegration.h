@@ -43,6 +43,7 @@ private:
     void createInputHandlers();
     static int getBatteryLevelStatic();
     static bool isBatteryChargingStatic();
+    static void setScreenshotCallbackStatic(void (*callback)());
     static void setFrontlightLevelStatic(int val, int temp);
     static void setFullScreenRefreshModeStatic(WaveForm waveform);
     // The Kindle port's hooks (device_kindle.cpp resolves them by name): the cadence of the full

@@ -1,6 +1,8 @@
 
 #include "koboplatformintegration.h"
 
+#include "kobotouchhandler.h"
+
 #include <QtFbSupport/private/qfbbackingstore_p.h>
 #include <QtFbSupport/private/qfbwindow_p.h>
 #include <QtGui/private/qguiapplication_p.h>
@@ -193,12 +195,19 @@ QFunctionPointer KoboPlatformIntegration::platformFunction(const QByteArray &fun
         return QFunctionPointer(setFastRefreshStatic);
     else if (function == QByteArrayLiteral("kindleSetDithering"))
         return QFunctionPointer(setDitheringStatic);
+    else if (function == QByteArrayLiteral("kindleSetScreenshotCallback"))
+        return QFunctionPointer(setScreenshotCallbackStatic);
     else if (function == KoboPlatformFunctions::enableWiFiConnectionIdentifier())
         return QFunctionPointer(enableWiFiConnectionStatic);
     else if (function == KoboPlatformFunctions::disableWiFiConnectionIdentifier())
         return QFunctionPointer(disableWiFiConnectionStatic);
 
     return nullptr;
+}
+
+void KoboPlatformIntegration::setScreenshotCallbackStatic(void (*callback)())
+{
+    KoboTouchHandler::setScreenshotCallback(callback);
 }
 
 void KoboPlatformIntegration::setFrontlightLevelStatic(int val, int temp)
