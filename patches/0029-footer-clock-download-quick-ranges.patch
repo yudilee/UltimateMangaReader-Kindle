@@ -1,0 +1,94 @@
+From 8adc578ccf85995efbe46bc824ec243cb3f9f70e Mon Sep 17 00:00:00 2001
+From: yudilee <yudi@hartonomotor-group.com>
+Date: Wed, 16 Dec 2026 09:33:50 +0700
+Subject: [PATCH] Footer clock refresh and quick download ranges
+
+- the reader footer's time/battery are refreshed every 30 s while the footer is shown (they used to
+  only change on a page turn);
+- the download dialog has Next 5 / Next 10 buttons that set the end chapter to the start + N.
+---
+ src/widgets/downloadmangachaptersdialog.cpp | 21 +++++++++++++++++++++
+ src/widgets/mangareaderwidget.cpp           | 21 +++++++++++++++++++++
+ 2 files changed, 42 insertions(+)
+
+diff --git a/src/widgets/downloadmangachaptersdialog.cpp b/src/widgets/downloadmangachaptersdialog.cpp
+index 51d131a..783c6be 100644
+--- a/src/widgets/downloadmangachaptersdialog.cpp
++++ b/src/widgets/downloadmangachaptersdialog.cpp
+@@ -1,6 +1,8 @@
+ #include "downloadmangachaptersdialog.h"
+ 
++#include <QHBoxLayout>
+ #include <QLineEdit>
++#include <QPushButton>
+ 
+ #include "ui_downloadmangachaptersdialog.h"
+ 
+@@ -28,6 +30,25 @@ void DownloadMangaChaptersDialog::adjustUI()
+     ui->spinBoxFrom->setFixedHeight(SIZES.buttonSize);
+     ui->spinBoxTo->setFixedHeight(SIZES.buttonSize);
+     ui->numpadWidget->setMinimumHeight(SIZES.numpadHeight);
++
++    // quick ranges: the default is from the current chapter to the last one
++    auto *quickRow = new QHBoxLayout();
++    for (const auto &[label, count] : {qMakePair(QStringLiteral("Next 5"), 5), qMakePair(QStringLiteral("Next 10"), 10)})
++    {
++        auto *button = new QPushButton(label, this);
++        button->setFocusPolicy(Qt::NoFocus);
++        button->setProperty("type", "pager");
++        button->setFixedHeight(SIZES.buttonSize);
++        connect(button, &QPushButton::clicked, this,
++                [this, count]()
++                {
++                    if (mangaInfo)
++                        ui->spinBoxTo->setValue(qMin(ui->spinBoxFrom->value() + count - 1,
++                                                    qMax(1, static_cast<int>(mangaInfo->chapters.size()))));
++                });
++        quickRow->addWidget(button);
++    }
++    ui->verticalLayout->insertLayout(qMax(0, ui->verticalLayout->count() - 1), quickRow);
+ }
+ 
+ DownloadMangaChaptersDialog::~DownloadMangaChaptersDialog()
+diff --git a/src/widgets/mangareaderwidget.cpp b/src/widgets/mangareaderwidget.cpp
+index 76e3215..4b579cf 100644
+--- a/src/widgets/mangareaderwidget.cpp
++++ b/src/widgets/mangareaderwidget.cpp
+@@ -8,6 +8,7 @@
+ #include <QPushButton>
+ #include <QSignalBlocker>
+ #include <QStyle>
++#include <QTimer>
+ #include <QtConcurrent>
+ 
+ #include "device.h"
+@@ -93,6 +94,26 @@ MangaReaderWidget::MangaReaderWidget(QWidget *parent)
+     ui->horizontalLayout->insertWidget(3, bookmarkButton);
+     connect(bookmarkButton, &QPushButton::clicked, this, &MangaReaderWidget::toggleBookmark);
+ 
++    // the footer carries the time and the battery: they are refreshed while it is on screen
++    auto *footerTimer = new QTimer(this);
++    footerTimer->setInterval(30000);
++    connect(footerTimer, &QTimer::timeout, this,
++            [this]()
++            {
++                if (footerLabel && footerLabel->isVisible() && currentProgress.numChapters > 0)
++                {
++                    footerText = QStringLiteral("Ch. %1/%2 · %3/%4 · %5 · %6%")
++                                     .arg(currentProgress.index.chapter + 1)
++                                     .arg(currentProgress.numChapters)
++                                     .arg(currentProgress.index.page + 1)
++                                     .arg(currentProgress.numPages)
++                                     .arg(QTime::currentTime().toString(QStringLiteral("HH:mm")))
++                                     .arg(Device::get().batteryLevel());
++                    updateFooter();
++                }
++            });
++    footerTimer->start();
++
+     setAttribute(Qt::WA_AcceptTouchEvents, true);
+ 
+     ui->readerFrontLightBar->setVisible(false);
+-- 
+2.34.1
+

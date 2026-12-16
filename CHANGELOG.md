@@ -233,6 +233,15 @@ published that way is installed on the next check.
   and page, *Delete* removes the selected one. Titles are resolved through the chapter URL, so they
   stay correct after the chapter list changes.
 
+
+## 16. Footer clock refresh, quick download ranges (patch 0029)
+
+* The reader footer (clock, battery) now refreshes every 30 s while it is on screen, not only on a
+  page turn.
+* The download dialog gained **Next 5** / **Next 10** buttons: they set the end chapter to the start
+  + 5/10, for a quick "download the next few unread chapters". (The app already flows into the next
+  chapter at the end of one, and returns to the info page after the last.)
+
 ---
 
 ## Known limitations
