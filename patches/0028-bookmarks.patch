@@ -1,0 +1,422 @@
+From 949333a603b8fb2990f83a1231a5a0e5b2c4d8df Mon Sep 17 00:00:00 2001
+From: yudilee <yudi@hartonomotor-group.com>
+Date: Wed, 16 Dec 2026 09:28:13 +0700
+Subject: [PATCH] Bookmarks: mark a page in the reader, list/jump/delete them
+ in the manga info page
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+- a new store per manga (bookmarks.dat next to the progress, its own cache-file type): chapter
+  (index + url), page, title (when known), time added;
+- the reader bottom bar gets a ★/☆ button: it toggles the current page, and the state follows the
+  page turns; the reader is told the manga by the currentMangaChanged signal;
+- the manga info header gets a Marks button: the list of the bookmarks with Open (jumps to the
+  chapter and page), Delete and Done (the titles are looked up by the chapter url so they stay
+  right when the chapters move).
+---
+ src/cachefile.h                   |   3 +-
+ src/readingprogress.cpp           |  85 ++++++++++++++++++++++
+ src/readingprogress.h             |  28 +++++++
+ src/widgets/mangainfowidget.cpp   | 117 ++++++++++++++++++++++++++++++
+ src/widgets/mangainfowidget.h     |   2 +
+ src/widgets/mangareaderwidget.cpp |  46 ++++++++++++
+ src/widgets/mangareaderwidget.h   |  11 +++
+ 7 files changed, 291 insertions(+), 1 deletion(-)
+
+diff --git a/src/cachefile.h b/src/cachefile.h
+index 816ee86..a0a2f71 100644
+--- a/src/cachefile.h
++++ b/src/cachefile.h
+@@ -10,7 +10,8 @@ enum class CacheFile : quint32
+     ReadingProgress = 2,
+     Favorites = 3,
+     Settings = 4,
+-    MangaList = 5
++    MangaList = 5,
++    Bookmarks = 6
+ };
+ 
+ // Both also set the version of the stream.
+diff --git a/src/readingprogress.cpp b/src/readingprogress.cpp
+index 891e10e..cfaac36 100644
+--- a/src/readingprogress.cpp
++++ b/src/readingprogress.cpp
+@@ -113,3 +113,88 @@ QDataStream &operator>>(QDataStream &str, ReadingProgress &m)
+ {
+     return str >> m.index >> m.chapterUrl >> m.numChapters >> m.numPages;
+ }
++
++QDataStream& operator<<(QDataStream& str, const Bookmark& m)
++{
++    str << m.chapter << m.page << m.chapterUrl << m.chapterTitle << m.added;
++    return str;
++}
++
++QDataStream& operator>>(QDataStream& str, Bookmark& m)
++{
++    str >> m.chapter >> m.page >> m.chapterUrl >> m.chapterTitle >> m.added;
++    return str;
++}
++
++QList<Bookmark> BookmarkStore::load(const QString& sourceName, const QString& mangaUrl)
++{
++    QList<Bookmark> bookmarks;
++    QFile file(CONF.mangainfodir(sourceName, mangaUrl) + "bookmarks.dat");
++    if (!file.open(QIODevice::ReadOnly))
++        return bookmarks;
++
++    QDataStream in(&file);
++    if (readCacheFileHeader(in, CacheFile::Bookmarks))
++        in >> bookmarks;
++    if (in.status() != QDataStream::Ok)
++    {
++        qDebug() << "Couldn't read the bookmarks of" << mangaUrl;
++        bookmarks.clear();
++    }
++    return bookmarks;
++}
++
++void BookmarkStore::save(const QString& sourceName, const QString& mangaUrl, const QList<Bookmark>& bookmarks)
++{
++    const QString dir = CONF.mangainfodir(sourceName, mangaUrl);
++    QDir().mkpath(dir);
++    QSaveFile file(dir + "bookmarks.dat");
++    if (!file.open(QIODevice::WriteOnly))
++        return;
++
++    QDataStream out(&file);
++    writeCacheFileHeader(out, CacheFile::Bookmarks);
++    out << bookmarks;
++    if (out.status() != QDataStream::Ok || !file.commit())
++        qDebug() << "Couldn't save the bookmarks in" << dir;
++}
++
++int BookmarkStore::indexOf(const QList<Bookmark>& bookmarks, int chapter, const QString& chapterUrl, int page)
++{
++    for (int i = 0; i < bookmarks.size(); i++)
++    {
++        const Bookmark& b = bookmarks.at(i);
++        if (b.page != page)
++            continue;
++        if (!chapterUrl.isEmpty() && !b.chapterUrl.isEmpty())
++        {
++            if (b.chapterUrl == chapterUrl)
++                return i;
++        }
++        else if (b.chapter == chapter)
++        {
++            return i;
++        }
++    }
++    return -1;
++}
++
++bool BookmarkStore::contains(const QList<Bookmark>& bookmarks, int chapter, const QString& chapterUrl, int page)
++{
++    return indexOf(bookmarks, chapter, chapterUrl, page) >= 0;
++}
++
++bool BookmarkStore::toggle(const QString& sourceName, const QString& mangaUrl, const Bookmark& bookmark)
++{
++    QList<Bookmark> bookmarks = load(sourceName, mangaUrl);
++    const int index = indexOf(bookmarks, bookmark.chapter, bookmark.chapterUrl, bookmark.page);
++    if (index >= 0)
++    {
++        bookmarks.removeAt(index);
++        save(sourceName, mangaUrl, bookmarks);
++        return false;
++    }
++    bookmarks.prepend(bookmark);
++    save(sourceName, mangaUrl, bookmarks);
++    return true;
++}
+diff --git a/src/readingprogress.h b/src/readingprogress.h
+index 81e3733..22bca26 100644
+--- a/src/readingprogress.h
++++ b/src/readingprogress.h
+@@ -34,3 +34,31 @@ public:
+ 
+ QDataStream& operator<<(QDataStream& str, const ReadingProgress& m);
+ QDataStream& operator>>(QDataStream& str, ReadingProgress& m);
++
++// A page the reader marked: the chapter by its index and url (the index can move when the chapters
++// change), the page and when it was added.
++struct Bookmark
++{
++    int chapter = 0;
++    int page = 0;
++    QString chapterUrl;
++    QString chapterTitle;
++    qint64 added = 0;
++};
++
++QDataStream& operator<<(QDataStream& str, const Bookmark& m);
++QDataStream& operator>>(QDataStream& str, Bookmark& m);
++
++// The bookmarks of a manga, in <mangainfodir>/bookmarks.dat (like its progress).
++class BookmarkStore
++{
++public:
++    static QList<Bookmark> load(const QString& sourceName, const QString& mangaUrl);
++    static void save(const QString& sourceName, const QString& mangaUrl, const QList<Bookmark>& bookmarks);
++    // The index of the bookmark at the same page (the chapter by its url when it is known, else by
++    // its index), -1 if there is none.
++    static int indexOf(const QList<Bookmark>& bookmarks, int chapter, const QString& chapterUrl, int page);
++    static bool contains(const QList<Bookmark>& bookmarks, int chapter, const QString& chapterUrl, int page);
++    // Adds the bookmark, or removes the one of that page. Returns whether it is bookmarked afterwards.
++    static bool toggle(const QString& sourceName, const QString& mangaUrl, const Bookmark& bookmark);
++};
+diff --git a/src/widgets/mangainfowidget.cpp b/src/widgets/mangainfowidget.cpp
+index 6893843..4780bb4 100644
+--- a/src/widgets/mangainfowidget.cpp
++++ b/src/widgets/mangainfowidget.cpp
+@@ -76,6 +76,14 @@ void MangaInfoWidget::adjustUI()
+         hdrLayout->insertWidget(dlIdx >= 0 ? dlIdx : hdrLayout->count(), pushButtonClearDownloads);
+         connect(pushButtonClearDownloads, &QPushButton::clicked, this,
+                 &MangaInfoWidget::openClearDownloadsDialog);
++
++        // the bookmarks of the manga (marked with ★ in the reader)
++        pushButtonBookmarks = new QPushButton(QStringLiteral("Marks"), ui->toolButtonDownload->parentWidget());
++        pushButtonBookmarks->setFocusPolicy(Qt::NoFocus);
++        pushButtonBookmarks->setProperty("type", "pager");
++        pushButtonBookmarks->setFixedHeight(SIZES.buttonSize);
++        hdrLayout->insertWidget(dlIdx >= 0 ? dlIdx : hdrLayout->count(), pushButtonBookmarks);
++        connect(pushButtonBookmarks, &QPushButton::clicked, this, &MangaInfoWidget::openBookmarksDialog);
+     }
+ 
+     ui->labelMangaInfoCover->setScaledContents(false);
+@@ -515,3 +523,112 @@ void MangaInfoWidget::openClearDownloadsDialog()
+     updateInfos();
+     updateClearDownloadsButton();
+ }
++
++void MangaInfoWidget::openBookmarksDialog()
++{
++    if (!currentmanga)
++        return;
++
++    ReadingProgress progress(currentmanga->sourceName, currentmanga->url);
++    progress.locate(currentmanga->chapters);
++
++    auto bookmarkLabel = [this](const Bookmark &b)
++    {
++        // the title of the chapter by its url (the index can move), else the one it had
++        for (const auto &ch : currentmanga->chapters)
++        {
++            if (ch.chapterUrl == b.chapterUrl)
++            {
++                return QStringLiteral("%1 — page %2").arg(ch.chapterTitle).arg(b.page + 1);
++            }
++        }
++        if (!b.chapterTitle.isEmpty())
++            return QStringLiteral("%1 — page %2").arg(b.chapterTitle).arg(b.page + 1);
++        return QStringLiteral("Chapter %1 — page %2").arg(b.chapter + 1).arg(b.page + 1);
++    };
++
++    QDialog dlg(this);
++    dlg.setWindowFlags(Qt::Popup);
++    dlg.setWindowTitle(QStringLiteral("Bookmarks"));
++    const QRect parentGeo = window()->geometry();
++    dlg.resize(parentGeo.width() * 88 / 100, parentGeo.height() * 70 / 100);
++    dlg.move(parentGeo.x() + (parentGeo.width() - dlg.width()) / 2,
++             parentGeo.y() + (parentGeo.height() - dlg.height()) / 2);
++
++    auto *vbox = new QVBoxLayout(&dlg);
++    vbox->setContentsMargins(16, 16, 16, 16);
++    vbox->setSpacing(10);
++
++    auto *titleLbl = new QLabel(QStringLiteral("Bookmarks — %1").arg(currentmanga->title), &dlg);
++    titleLbl->setWordWrap(true);
++    titleLbl->setStyleSheet(QStringLiteral("font-size: 10.5pt; font-weight: bold;"));
++    vbox->addWidget(titleLbl);
++
++    auto *listWidget = new QListWidget(&dlg);
++    activateScroller(listWidget);
++    auto fillList = [&]()
++    {
++        listWidget->clear();
++        const auto bookmarks = BookmarkStore::load(currentmanga->sourceName, currentmanga->url);
++        for (const auto &b : bookmarks)
++        {
++            auto *item = new QListWidgetItem(bookmarkLabel(b), listWidget);
++            item->setData(Qt::UserRole, b.chapter);
++            item->setData(Qt::UserRole + 1, b.page);
++            item->setData(Qt::UserRole + 2, b.chapterUrl);
++        }
++        if (bookmarks.isEmpty())
++        {
++            auto *empty = new QListWidgetItem(
++                QStringLiteral("No bookmarks yet. Tap ☆ in the reader to mark a page."), listWidget);
++            empty->setFlags(Qt::NoItemFlags);
++        }
++    };
++    fillList();
++    vbox->addWidget(listWidget, 1);
++
++    auto *btnOpen = new QPushButton(QStringLiteral("Open"), &dlg);
++    auto *btnDelete = new QPushButton(QStringLiteral("Delete"), &dlg);
++    btnOpen->setProperty("type", "primary");
++    btnDelete->setProperty("type", "pager");
++    btnOpen->setFocusPolicy(Qt::NoFocus);
++    btnDelete->setFocusPolicy(Qt::NoFocus);
++    btnOpen->setFixedHeight(SIZES.buttonSize + 4);
++    btnDelete->setFixedHeight(SIZES.buttonSize + 4);
++
++    auto *btnRow = new QHBoxLayout();
++    btnRow->addWidget(btnDelete);
++    btnRow->addWidget(btnOpen);
++    vbox->addLayout(btnRow);
++
++    connect(btnDelete, &QPushButton::clicked, &dlg,
++            [&]()
++            {
++                auto *item = listWidget->currentItem();
++                if (!item || !(item->flags() & Qt::ItemIsEnabled))
++                    return;
++                auto bookmarks = BookmarkStore::load(currentmanga->sourceName, currentmanga->url);
++                const int index = BookmarkStore::indexOf(bookmarks, item->data(Qt::UserRole).toInt(),
++                                                        item->data(Qt::UserRole + 2).toString(),
++                                                        item->data(Qt::UserRole + 1).toInt());
++                if (index >= 0)
++                {
++                    bookmarks.removeAt(index);
++                    BookmarkStore::save(currentmanga->sourceName, currentmanga->url, bookmarks);
++                }
++                fillList();
++            });
++    connect(btnOpen, &QPushButton::clicked, &dlg,
++            [&]()
++            {
++                auto *item = listWidget->currentItem();
++                if (!item || !(item->flags() & Qt::ItemIsEnabled))
++                    return;
++                const int chapter = item->data(Qt::UserRole).toInt();
++                const int page = item->data(Qt::UserRole + 1).toInt();
++                dlg.accept();
++                emit readMangaClicked({qBound(0, chapter, currentmanga->chapters.size() - 1), qMax(0, page)});
++            });
++
++    dlg.exec();
++}
+diff --git a/src/widgets/mangainfowidget.h b/src/widgets/mangainfowidget.h
+index 5821398..1f156b4 100644
+--- a/src/widgets/mangainfowidget.h
++++ b/src/widgets/mangainfowidget.h
+@@ -58,9 +58,11 @@ private:
+     QSharedPointer<MangaInfo> currentmanga;
+     bool summaryExpanded = false;
+     QPushButton *pushButtonClearDownloads = nullptr;
++    QPushButton *pushButtonBookmarks = nullptr;
+ 
+     void adjustUI();
+     void openClearDownloadsDialog();
++    void openBookmarksDialog();
+     void updateClearDownloadsButton();
+ 
+     void updateInfos();
+diff --git a/src/widgets/mangareaderwidget.cpp b/src/widgets/mangareaderwidget.cpp
+index 29d5cf3..76e3215 100644
+--- a/src/widgets/mangareaderwidget.cpp
++++ b/src/widgets/mangareaderwidget.cpp
+@@ -2,6 +2,7 @@
+ 
+ #include <QBoxLayout>
+ #include <QCheckBox>
++#include <QDateTime>
+ #include <QDialog>
+ #include <QMouseEvent>
+ #include <QPushButton>
+@@ -82,6 +83,16 @@ MangaReaderWidget::MangaReaderWidget(QWidget *parent)
+     connect(panelModeButton, &QPushButton::clicked, this, &MangaReaderWidget::openReaderPrefsDialog);
+     updatePanelButton();
+ 
++    // ★ marks the page (the list is in the Bookmarks dialog of the manga info page)
++    bookmarkButton = new QPushButton(ui->frameButtons);
++    bookmarkButton->setFocusPolicy(Qt::NoFocus);
++    bookmarkButton->setProperty("type", "pager");
++    bookmarkButton->setFixedHeight(SIZES.buttonSize + 2);
++    bookmarkButton->setFixedWidth(SIZES.buttonSize + 2);
++    bookmarkButton->setText(QStringLiteral("☆"));
++    ui->horizontalLayout->insertWidget(3, bookmarkButton);
++    connect(bookmarkButton, &QPushButton::clicked, this, &MangaReaderWidget::toggleBookmark);
++
+     setAttribute(Qt::WA_AcceptTouchEvents, true);
+ 
+     ui->readerFrontLightBar->setVisible(false);
+@@ -253,8 +264,43 @@ void MangaReaderWidget::updateMenuBar()
+     ui->batteryIcon->updateIcon();
+ }
+ 
++void MangaReaderWidget::setManga(const QString &sourceName, const QString &mangaUrl)
++{
++    mangaSourceName = sourceName;
++    this->mangaUrl = mangaUrl;
++    bookmarks = BookmarkStore::load(mangaSourceName, mangaUrl);
++    updateBookmarkButton();
++}
++
++void MangaReaderWidget::toggleBookmark()
++{
++    if (mangaSourceName.isEmpty() || mangaUrl.isEmpty())
++        return;
++
++    Bookmark bookmark;
++    bookmark.chapter = currentProgress.index.chapter;
++    bookmark.page = currentProgress.index.page;
++    bookmark.chapterUrl = currentProgress.chapterUrl;
++    bookmark.added = QDateTime::currentSecsSinceEpoch();
++    BookmarkStore::toggle(mangaSourceName, mangaUrl, bookmark);
++    bookmarks = BookmarkStore::load(mangaSourceName, mangaUrl);
++    updateBookmarkButton();
++}
++
++void MangaReaderWidget::updateBookmarkButton()
++{
++    if (!bookmarkButton)
++        return;
++    const bool marked = BookmarkStore::contains(bookmarks, currentProgress.index.chapter,
++                                                currentProgress.chapterUrl, currentProgress.index.page);
++    bookmarkButton->setText(marked ? QStringLiteral("★") : QStringLiteral("☆"));
++}
++
+ void MangaReaderWidget::updateCurrentIndex(const ReadingProgress &progress)
+ {
++    currentProgress = progress;
++    updateBookmarkButton();
++
+     ui->labelReaderChapter->setText("Chapter: " + QString::number(progress.index.chapter + 1) + "/" +
+                                     QString::number(progress.numChapters));
+     ui->labelReaderPage->setText("Page: " + QString::number(progress.index.page + 1) + "/" +
+diff --git a/src/widgets/mangareaderwidget.h b/src/widgets/mangareaderwidget.h
+index 732f307..d73af8d 100644
+--- a/src/widgets/mangareaderwidget.h
++++ b/src/widgets/mangareaderwidget.h
+@@ -43,6 +43,8 @@ public:
+     bool addImageToCache(const QString &path, QSharedPointer<QImage> img);
+     void updateMenuBar();
+     void setSettings(Settings *settings);
++    // the manga whose pages are shown: the bookmarks are kept by it
++    void setManga(const QString &sourceName, const QString &mangaUrl);
+     // gamma and the status footer, from the settings (called again when they change)
+     void applyReaderOptions();
+     QDialog *gotoDialog() const { return gotodialog; }
+@@ -105,6 +107,15 @@ private:
+     QString footerText;
+     void updateFooter();
+ 
++    // The page the reader is on and its bookmarks (★ in the bottom bar)
++    ReadingProgress currentProgress;
++    QString mangaSourceName;
++    QString mangaUrl;
++    QList<Bookmark> bookmarks;
++    QPushButton *bookmarkButton = nullptr;
++    void toggleBookmark();
++    void updateBookmarkButton();
++
+     // Guided View (panel-by-panel zoom), auto-split spreads, and E-Ink paged webtoon slicing
+     QPushButton *panelModeButton = nullptr;
+     QVector<QRect> activeRegions;
+-- 
+2.34.1
+

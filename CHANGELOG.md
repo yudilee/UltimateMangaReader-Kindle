@@ -224,6 +224,15 @@ by default: the sources/ of this repository, which `tools/sync-sources.sh` copie
 internet on the next open — no redeploy needed. A source added to `umr/sources/index.yaml` and
 published that way is installed on the next check.
 
+
+## 15. Bookmarks (patch 0028)
+
+* **★ in the reader bottom bar** marks/unmarks the page you are on (the state follows page turns); the
+  bookmarks are kept per manga, next to its progress.
+* **Marks on the manga info header** opens the list (chapter — page). *Open* jumps to that chapter
+  and page, *Delete* removes the selected one. Titles are resolved through the chapter URL, so they
+  stay correct after the chapter list changes.
+
 ---
 
 ## Known limitations
