@@ -281,6 +281,18 @@ published that way is installed on the next check.
 * The chapter actions (Marks, Read, Sort & Filter) are pill buttons with the same popup-sheet style
   as the reader's Read sheet.
 
+
+## 20. Side drawer menu & 1-tap chapter controls (patch 0034)
+
+* **Burger menu (`☰`) redesigned as a full-height E-Ink side drawer** (`68%` width, crisp 2 px
+  border, `Menu` header + `✕` close, grouped left-aligned rows with **Display & Light** at the top,
+  and a distinct bottom **Exit UMR** button).
+* **1-tap Chapter Sort & Filter pills** right on the manga page's chapter header: **`↓ Newest` /
+  `↑ Oldest`** flips descending/ascending in one tap, and **`All` / `Downloaded` / `Unread`**
+  cycles the filter (highlighted black when active).
+* **Fixes:** empty filter results now show `0 / N Chapters` instead of `1`, chapter filter resets
+  to `All` when switching to another manga, and `Downloaded` also matches `<hash>_offline` markers.
+
 ---
 
 ## Known limitations

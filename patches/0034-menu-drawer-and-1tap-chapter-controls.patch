@@ -1,0 +1,370 @@
+From 7647acdc6fae3a917a2b85b62910a37cadb714b3 Mon Sep 17 00:00:00 2001
+From: yudilee <yudi@hartonomotor-group.com>
+Date: Wed, 16 Dec 2026 10:24:59 +0700
+Subject: [PATCH] Redesign burger menu as E-Ink side drawer and add 1-tap
+ chapter sort/filter pills
+
+---
+ src/widgets/mainwidget.cpp      |   3 +
+ src/widgets/mangainfowidget.cpp |  85 +++++++++++++++-------
+ src/widgets/mangainfowidget.h   |   2 +
+ src/widgets/menudialog.cpp      | 120 +++++++++++++++++++++++++++-----
+ src/widgets/menudialog.h        |   3 +-
+ 5 files changed, 170 insertions(+), 43 deletions(-)
+
+diff --git a/src/widgets/mainwidget.cpp b/src/widgets/mainwidget.cpp
+index 5ebc27c..a17442f 100644
+--- a/src/widgets/mainwidget.cpp
++++ b/src/widgets/mainwidget.cpp
+@@ -1309,6 +1309,9 @@ void MainWidget::menuDialogButtonPressed(MenuButton button)
+         case AboutButton:
+             aboutDialog->open();
+             break;
++        case DisplayButton:
++            openDisplayDialog();
++            break;
+     }
+ }
+ 
+diff --git a/src/widgets/mangainfowidget.cpp b/src/widgets/mangainfowidget.cpp
+index 2a1c757..4969950 100644
+--- a/src/widgets/mangainfowidget.cpp
++++ b/src/widgets/mangainfowidget.cpp
+@@ -101,7 +101,7 @@ void MangaInfoWidget::adjustUI()
+         QStringLiteral("border: 2px solid black; background: white; color: #666666; font-size: 8pt;"));
+ 
+     ui->labelMangaInfoTitle->setStyleSheet(QStringLiteral("font-size: 10.5pt; font-weight: bold;"));
+-    // the chapters header gets a Sort & Filter button next to it
++    // 1-tap Sort (↓ Newest / ↑ Oldest) and Filter (All / Downloaded / Unread) right on the chapters header
+     if (auto *vbox = qobject_cast<QBoxLayout *>(ui->labelChaptersHeader->parentWidget()->layout()))
+     {
+         const int idx = vbox->indexOf(ui->labelChaptersHeader);
+@@ -109,17 +109,38 @@ void MangaInfoWidget::adjustUI()
+         {
+             QLayoutItem *labelItem = vbox->takeAt(idx);
+             auto *row = new QHBoxLayout();
+-            row->setSpacing(8);
++            row->setContentsMargins(0, 4, 12, 2);
++            row->setSpacing(6);
+             row->addWidget(labelItem->widget(), 1);
+             delete labelItem;
+-            pushButtonChapterSort = new QPushButton(QStringLiteral("Sort & Filter"),
++
++            pushButtonChapterSort = new QPushButton(QStringLiteral("↓ Newest"),
+                                                     ui->labelChaptersHeader->parentWidget());
+             pushButtonChapterSort->setFocusPolicy(Qt::NoFocus);
+             pushButtonChapterSort->setProperty("type", "pager");
+-            pushButtonChapterSort->setFixedHeight(SIZES.buttonSize);
++            pushButtonChapterSort->setFixedHeight(SIZES.buttonSize - 2);
+             row->addWidget(pushButtonChapterSort);
++            connect(pushButtonChapterSort, &QPushButton::clicked, this,
++                    [this]()
++                    {
++                        chaptersNewestFirst = !chaptersNewestFirst;
++                        updateChapterList();
++                    });
++
++            pushButtonChapterFilter = new QPushButton(QStringLiteral("All"),
++                                                      ui->labelChaptersHeader->parentWidget());
++            pushButtonChapterFilter->setFocusPolicy(Qt::NoFocus);
++            pushButtonChapterFilter->setProperty("type", "pager");
++            pushButtonChapterFilter->setFixedHeight(SIZES.buttonSize - 2);
++            row->addWidget(pushButtonChapterFilter);
++            connect(pushButtonChapterFilter, &QPushButton::clicked, this,
++                    [this]()
++                    {
++                        chaptersFilter = (chaptersFilter + 1) % 3;
++                        updateChapterList();
++                    });
++
+             vbox->insertLayout(idx, row);
+-            connect(pushButtonChapterSort, &QPushButton::clicked, this, &MangaInfoWidget::openChapterSortDialog);
+         }
+     }
+ 
+@@ -169,6 +190,7 @@ void MangaInfoWidget::setManga(QSharedPointer<MangaInfo> manga)
+             currentmanga->disconnect(this);
+         currentmanga.clear();
+         currentmanga = manga;
++        chaptersFilter = 0;
+ 
+         QObject::connect(currentmanga.get(), &MangaInfo::updatedSignal, this, &MangaInfoWidget::updateManga);
+ 
+@@ -725,22 +747,31 @@ void MangaInfoWidget::updateChapterList()
+     // without a progress file every chapter counts as unread (the default index would say chapter 0)
+     const bool hasProgress = progress.deserialize(currentmanga->sourceName, currentmanga->url);
+     QHash<QString, int> pagesOnDisk;
++    QSet<QString> offlineMarkers;
+     const QDir imagesDir(CONF.mangaimagesdir(currentmanga->sourceName, currentmanga->url));
+     for (const QString &file : imagesDir.entryList(QDir::Files))
+-        pagesOnDisk[file.section('_', 0, 0)]++;
++    {
++        const QString hash = file.section('_', 0, 0);
++        if (file.endsWith(QLatin1String("_offline")))
++            offlineMarkers.insert(hash);
++        else
++            pagesOnDisk[hash]++;
++    }
+ 
+     auto *model = new QStandardItemModel(this);
+     const int total = currentmanga->chapters.size();
+     const int step = chaptersNewestFirst ? -1 : 1;
+     const int start = chaptersNewestFirst ? total - 1 : 0;
++    int shown = 0;
+     for (int i = start; i >= 0 && i < total; i += step)
+     {
+         const auto &chapter = currentmanga->chapters[i];
+         const bool read = hasProgress && i <= progress.index.chapter;
+ 
+         const QString hash = CONF.pagefilename(chapter.chapterUrl, 0).section('_', 0, 0);
+-        const bool downloaded = chapter.pagesLoaded && !chapter.pages.isEmpty() &&
+-                                pagesOnDisk.value(hash) >= chapter.pages.count();
++        const bool downloaded = offlineMarkers.contains(hash) ||
++                                (chapter.pagesLoaded && !chapter.pages.isEmpty() &&
++                                 pagesOnDisk.value(hash) >= chapter.pages.count());
+ 
+         if (chaptersFilter == 1 && !downloaded)
+             continue;
+@@ -757,9 +788,10 @@ void MangaInfoWidget::updateChapterList()
+         item->setFont(font);
+         item->setForeground(read ? QColor(120, 120, 120) : QColor(Qt::black));
+         model->appendRow(item);
++        shown++;
+     }
+ 
+-    if (model->rowCount() == 0 && total > 0)
++    if (shown == 0 && total > 0)
+     {
+         auto *empty = new QStandardItem(chaptersFilter == 1 ? QStringLiteral("No chapters downloaded yet.")
+                                                             : QStringLiteral("All chapters are read."));
+@@ -773,29 +805,32 @@ void MangaInfoWidget::updateChapterList()
+     ui->listViewChapters->setModel(model);
+ 
+     if (total == 0)
+-    {
+         ui->labelChaptersHeader->setText(QStringLiteral("No Chapters"));
+-    }
++    else if (chaptersFilter != 0)
++        ui->labelChaptersHeader->setText(QStringLiteral("%1 / %2 Chapters").arg(shown).arg(total));
+     else
+-    {
+-        QStringList parts;
+-        if (model->rowCount() != total)
+-            parts << QStringLiteral("%1 of %2 Chapters").arg(model->rowCount()).arg(total);
+-        else
+-            parts << QStringLiteral("%1 Chapters").arg(total);
+-        parts << QStringLiteral("%1 first").arg(chaptersNewestFirst ? QStringLiteral("Newest")
+-                                                                   : QStringLiteral("Oldest"));
+-        if (chaptersFilter == 1)
+-            parts << QStringLiteral("Downloaded");
+-        else if (chaptersFilter == 2)
+-            parts << QStringLiteral("Unread");
+-        ui->labelChaptersHeader->setText(parts.join(QStringLiteral(" · ")));
+-    }
++        ui->labelChaptersHeader->setText(QStringLiteral("%1 Chapters").arg(total));
+ 
++    updateChapterControls();
+     updateChapterPagination();
+     QTimer::singleShot(0, this, &MangaInfoWidget::updateChapterPagination);
+ }
+ 
++void MangaInfoWidget::updateChapterControls()
++{
++    if (pushButtonChapterSort)
++        pushButtonChapterSort->setText(chaptersNewestFirst ? QStringLiteral("↓ Newest")
++                                                           : QStringLiteral("↑ Oldest"));
++    if (pushButtonChapterFilter)
++    {
++        static const char *labels[] = {"All", "Downloaded", "Unread"};
++        pushButtonChapterFilter->setText(QString::fromLatin1(labels[qBound(0, chaptersFilter, 2)]));
++        pushButtonChapterFilter->setProperty("type", chaptersFilter == 0 ? "pager" : "primary");
++        pushButtonChapterFilter->style()->unpolish(pushButtonChapterFilter);
++        pushButtonChapterFilter->style()->polish(pushButtonChapterFilter);
++    }
++}
++
+ void MangaInfoWidget::openChapterSortDialog()
+ {
+     if (!currentmanga)
+diff --git a/src/widgets/mangainfowidget.h b/src/widgets/mangainfowidget.h
+index 52f9641..61b01ea 100644
+--- a/src/widgets/mangainfowidget.h
++++ b/src/widgets/mangainfowidget.h
+@@ -61,6 +61,7 @@ private:
+     QPushButton *pushButtonBookmarks = nullptr;
+     QPushButton *pushButtonReadState = nullptr;
+     QPushButton *pushButtonChapterSort = nullptr;
++    QPushButton *pushButtonChapterFilter = nullptr;
+     bool chaptersNewestFirst = true;
+     int chaptersFilter = 0;  // 0 = all, 1 = downloaded, 2 = unread
+ 
+@@ -70,6 +71,7 @@ private:
+     void openReadStateDialog();
+     void openChapterSortDialog();
+     void updateChapterList();
++    void updateChapterControls();
+     void updateClearDownloadsButton();
+ 
+     void updateInfos();
+diff --git a/src/widgets/menudialog.cpp b/src/widgets/menudialog.cpp
+index 1e86031..304e403 100644
+--- a/src/widgets/menudialog.cpp
++++ b/src/widgets/menudialog.cpp
+@@ -1,6 +1,11 @@
+ #include "menudialog.h"
+ 
++#include <QFrame>
++#include <QHBoxLayout>
++#include <QLabel>
++#include <QPushButton>
+ #include <QShowEvent>
++#include <QVBoxLayout>
+ 
+ #include "staticsettings.h"
+ #include "utils.h"
+@@ -12,23 +17,99 @@ MenuDialog::MenuDialog(QWidget *parent) : QDialog(parent), ui(new Ui::MenuDialog
+     ui->setupUi(this);
+ 
+     setWindowFlags(Qt::Popup);
+-
+-    ui->toolButtonMenu->setFixedSize(QSize(SIZES.menuIconSize, SIZES.menuIconSize));
+-    ui->toolButtonMenu->setIconSize(QSize(SIZES.menuIconSize, SIZES.menuIconSize));
+-
+-    ui->pushButtonExit->setFixedHeight(SIZES.buttonSize);
+-    ui->pushButtonSettings->setFixedHeight(SIZES.buttonSize);
+-    ui->pushButtonClearDownloads->setFixedHeight(SIZES.buttonSize);
+-    ui->pushButtonUpdateMangaList->setFixedHeight(SIZES.buttonSize);
+-    ui->pushButtonScreenshot->setFixedHeight(SIZES.buttonSize);
+-    ui->pushButtonAbout->setFixedHeight(SIZES.buttonSize);
+-
+-    ui->pushButtonExit->setProperty("type", "borderless");
+-    ui->pushButtonSettings->setProperty("type", "borderless");
+-    ui->pushButtonClearDownloads->setProperty("type", "borderless");
+-    ui->pushButtonUpdateMangaList->setProperty("type", "borderless");
+-    ui->pushButtonScreenshot->setProperty("type", "borderless");
+-    ui->pushButtonAbout->setProperty("type", "borderless");
++    setStyleSheet(QStringLiteral("MenuDialog { background: white; border: 2px solid black; }"));
++
++    // Hide legacy .ui spacers/lines/duplicate burger icon and rebuild as a clean E-Ink side drawer
++    ui->toolButtonMenu->hide();
++    for (QFrame *f : {ui->frame, ui->frame_2, ui->frame_3, ui->frame_4})
++        f->hide();
++    while (ui->verticalLayout->count() > 0)
++    {
++        QLayoutItem *item = ui->verticalLayout->takeAt(0);
++        if (item->layout())
++        {
++            while (item->layout()->count() > 0)
++                delete item->layout()->takeAt(0);
++            delete item->layout();
++        }
++        else if (!item->widget())
++        {
++            delete item;
++        }
++    }
++
++    ui->verticalLayout->setContentsMargins(0, 0, 0, 12);
++    ui->verticalLayout->setSpacing(0);
++
++    // Drawer header: title + close button
++    auto *header = new QFrame(this);
++    header->setStyleSheet(QStringLiteral("border-bottom: 2px solid black; background: white;"));
++    auto *hdrLayout = new QHBoxLayout(header);
++    hdrLayout->setContentsMargins(16, 12, 10, 12);
++    auto *titleLbl = new QLabel(QStringLiteral("Menu"), header);
++    titleLbl->setStyleSheet(QStringLiteral("font-size: 11.5pt; font-weight: bold; border: none;"));
++    auto *closeBtn = new QPushButton(QStringLiteral("✕"), header);
++    closeBtn->setFocusPolicy(Qt::NoFocus);
++    closeBtn->setProperty("type", "borderless");
++    closeBtn->setFixedSize(SIZES.buttonSize, SIZES.buttonSize);
++    closeBtn->setStyleSheet(QStringLiteral("font-size: 11pt; font-weight: bold; border: none;"));
++    connect(closeBtn, &QPushButton::clicked, this, &MenuDialog::close);
++    hdrLayout->addWidget(titleLbl, 1);
++    hdrLayout->addWidget(closeBtn);
++    ui->verticalLayout->addWidget(header);
++
++    auto styleRow = [](QPushButton *btn, const QString &label = QString())
++    {
++        if (!label.isEmpty())
++            btn->setText(label);
++        btn->setFocusPolicy(Qt::NoFocus);
++        btn->setProperty("type", "borderless");
++        btn->setFixedHeight(SIZES.buttonSize + 10);
++        btn->setStyleSheet(QStringLiteral(
++            "QPushButton { text-align: left; padding: 0px 18px; font-size: 9.5pt; "
++            "border: none; border-bottom: 1px solid #d0d0d0; background: white; color: black; }"
++            "QPushButton:pressed { background: black; color: white; }"));
++    };
++
++    auto addSectionGap = [this]()
++    {
++        auto *gap = new QFrame(this);
++        gap->setFixedHeight(10);
++        gap->setStyleSheet(QStringLiteral("background: #f0f0f0; border-bottom: 1px solid #c0c0c0;"));
++        ui->verticalLayout->addWidget(gap);
++    };
++
++    auto *btnDisplay = new QPushButton(QStringLiteral("Display & Light"), this);
++    connect(btnDisplay, &QPushButton::clicked, this, [this]() { done(DisplayButton); });
++
++    // Group 1: Display, Library & Sources
++    for (QPushButton *b : {btnDisplay, ui->pushButtonUpdateMangaList, ui->pushButtonSources,
++                           ui->pushButtonClearDownloads})
++    {
++        styleRow(b);
++        ui->verticalLayout->addWidget(b);
++    }
++
++    addSectionGap();
++
++    // Group 2: Settings & Tools
++    for (QPushButton *b : {ui->pushButtonSettings, ui->pushButtonScreenshot, ui->pushButtonAbout})
++    {
++        styleRow(b);
++        ui->verticalLayout->addWidget(b);
++    }
++
++    ui->verticalLayout->addStretch(1);
++
++    // Distinct bottom Exit button so it is never tapped by accident
++    auto *exitWrap = new QHBoxLayout();
++    exitWrap->setContentsMargins(16, 12, 16, 4);
++    ui->pushButtonExit->setText(QStringLiteral("Exit UMR"));
++    ui->pushButtonExit->setFocusPolicy(Qt::NoFocus);
++    ui->pushButtonExit->setProperty("type", "pager");
++    ui->pushButtonExit->setFixedHeight(SIZES.buttonSize + 6);
++    exitWrap->addWidget(ui->pushButtonExit);
++    ui->verticalLayout->addLayout(exitWrap);
+ }
+ 
+ MenuDialog::~MenuDialog()
+@@ -38,6 +119,11 @@ MenuDialog::~MenuDialog()
+ 
+ void MenuDialog::showEvent(QShowEvent *event)
+ {
++    if (parentWidget())
++    {
++        const int drawerW = qMax(300, parentWidget()->width() * 68 / 100);
++        resize(drawerW, parentWidget()->height());
++    }
+     QDialog::showEvent(event);
+     // the cache size on the button: the Storage dialog has the breakdown
+     const qint64 cacheMb = dirSize(CONF.cacheDir + QLatin1Char('/')) / (1024 * 1024);
+diff --git a/src/widgets/menudialog.h b/src/widgets/menudialog.h
+index 8c9201d..025949c 100644
+--- a/src/widgets/menudialog.h
++++ b/src/widgets/menudialog.h
+@@ -14,7 +14,8 @@ enum MenuButton
+     AboutButton,
+     UpdateMangaListsButton,
+     SourcesButton,
+-    ScreenshotButton
++    ScreenshotButton,
++    DisplayButton
+ };
+ 
+ namespace Ui
+-- 
+2.34.1
+
