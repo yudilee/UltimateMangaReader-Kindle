@@ -1,0 +1,246 @@
+From 3ae5074fc0b04d21b59a83c7ad8724ff38f97aa2 Mon Sep 17 00:00:00 2001
+From: yudilee <yudi@hartonomotor-group.com>
+Date: Wed, 16 Dec 2026 09:12:11 +0700
+Subject: [PATCH] Protect downloaded chapters from the eviction, backup/restore
+ of the app data
+
+- The downloader writes a <chapter>_offline marker for the chapters it was asked for; evictOldImages
+  skips a manga that has one (the page cache of the read chapters is what gets evicted, not the
+  chapters downloaded to be read offline). The Clear DL dialog still lists/deletes them by prefix.
+- Settings -> Backup data / Restore data: settings.dat, favorites.dat, frontlight.dat, cacheversion
+  and each manga's mangainfo.dat + progress.dat go to /mnt/us/umr-backup (over USB), and back.
+---
+ src/mangachapterdownloadmanager.cpp | 18 ++++++
+ src/utils.cpp                       |  5 ++
+ src/widgets/mangainfowidget.cpp     |  2 +
+ src/widgets/settingsdialog.cpp      | 90 +++++++++++++++++++++++++++++
+ src/widgets/settingsdialog.h        |  2 +
+ src/widgets/settingsdialog.ui       | 24 ++++++++
+ 6 files changed, 141 insertions(+)
+
+diff --git a/src/mangachapterdownloadmanager.cpp b/src/mangachapterdownloadmanager.cpp
+index b55c4de..ee0b685 100644
+--- a/src/mangachapterdownloadmanager.cpp
++++ b/src/mangachapterdownloadmanager.cpp
+@@ -1,5 +1,10 @@
+ #include "mangachapterdownloadmanager.h"
+ 
++#include <QDir>
++#include <QFile>
++
++#include "staticsettings.h"
++
+ MangaChapterDownloadManager::MangaChapterDownloadManager(NetworkManager *networkManager,
+                                                          MangaRepository *repository, QObject *parent)
+     : QObject(parent),
+@@ -219,6 +224,19 @@ void MangaChapterDownloadManager::downloadMangaChapters(QSharedPointer<MangaInfo
+     QStringList chapterUrls;
+     for (int c = qMax(0, fromChapter); c <= toChapterInclusive && c < mangaInfo->chapters.count(); c++)
+         chapterUrls.append(mangaInfo->chapters[c].chapterUrl);
++
++    // mark the chapters the user asked for: evictOldImages keeps their pages (a read chapter is only
++    // the cache, these were downloaded to be read offline)
++    const QString imagesPath = CONF.mangaimagesdir(mangaInfo->sourceName, mangaInfo->url);
++    QDir().mkpath(imagesPath);
++    for (const QString &chapterUrl : std::as_const(chapterUrls))
++    {
++        const QString prefix = CONF.pagefilename(chapterUrl, 0).section(QLatin1Char('_'), 0, 0);
++        QFile marker(imagesPath + prefix + QStringLiteral("_offline"));
++        if (marker.open(QIODevice::WriteOnly))
++            marker.close();
++    }
++
+     downloadJobs.append({mangaInfo, chapterUrls});
+     processNextJob();
+ }
+diff --git a/src/utils.cpp b/src/utils.cpp
+index 566fa44..ed54249 100644
+--- a/src/utils.cpp
++++ b/src/utils.cpp
+@@ -192,6 +192,11 @@ qint64 evictOldImages(qint64 limitMb)
+             if (bytes <= 0)
+                 continue;
+ 
++            // the chapters the user downloaded (the marker is written by the downloader) are kept:
++            // only the pages that are the read cache are evicted
++            if (!images.entryList(QStringList() << QStringLiteral("*_offline"), QDir::Files).isEmpty())
++                continue;
++
+             // the newest page in it says when the manga was read last
+             qint64 lastWrite = QFileInfo(imagesPath).lastModified().toSecsSinceEpoch();
+             const auto files = images.entryInfoList(QDir::Files | QDir::Hidden);
+diff --git a/src/widgets/mangainfowidget.cpp b/src/widgets/mangainfowidget.cpp
+index f33a1c6..6893843 100644
+--- a/src/widgets/mangainfowidget.cpp
++++ b/src/widgets/mangainfowidget.cpp
+@@ -373,6 +373,8 @@ void MangaInfoWidget::openClearDownloadsDialog()
+     QHash<QString, QPair<int, qint64>> prefixStats;
+     for (const QFileInfo &fi : imgDir.entryInfoList(QDir::Files | QDir::NoDotAndDotDot))
+     {
++        if (fi.fileName().endsWith(QLatin1String("_offline")))
++            continue;
+         const QString prefix = fi.fileName().section(QLatin1Char('_'), 0, 0);
+         auto &entry = prefixStats[prefix];
+         entry.first++;
+diff --git a/src/widgets/settingsdialog.cpp b/src/widgets/settingsdialog.cpp
+index e50a9cd..374e549 100644
+--- a/src/widgets/settingsdialog.cpp
++++ b/src/widgets/settingsdialog.cpp
+@@ -3,12 +3,17 @@
+ #include <cmath>
+ 
+ #include <QBoxLayout>
++#include <QDir>
++#include <QFile>
++#include <QFileInfo>
++#include <QMessageBox>
+ #include <QCheckBox>
+ #include <QComboBox>
+ #include <QLabel>
+ #include <QScrollBar>
+ 
+ #include "sourcechecklist.h"
++#include "staticsettings.h"
+ #include "ui_settingsdialog.h"
+ #include "widgetutils.h"
+ 
+@@ -273,3 +278,88 @@ void SettingsDialog::on_pushButtonSourcesRepository_clicked()
+     close();
+     emit sourcesRepositoryEditRequested();
+ }
++
++// Backup/Restore of the data that is not in the cache of the pages: the settings, the favorites and
++// the progress/info of each manga. It goes to /mnt/us/umr-backup (a PC can see it over USB).
++static const char *kBackupDir = "/mnt/us/umr-backup";
++
++void SettingsDialog::on_pushButtonBackupData_clicked()
++{
++    updateSettings();
++
++    const QDir cacheDir(CONF.cacheDir);
++    int copied = 0;
++    auto copy = [&](const QString &relative)
++    {
++        const QString from = CONF.cacheDir + relative;
++        const QString to = QString(kBackupDir) + "/" + relative;
++        QDir().mkpath(QFileInfo(to).absolutePath());
++        QFile::remove(to);
++        if (QFile::copy(from, to))
++            copied++;
++    };
++
++    for (const char *name : {"settings.dat", "favorites.dat", "frontlight.dat", "cacheversion"})
++        if (QFile::exists(CONF.cacheDir + name))
++            copy(name);
++
++    for (const QFileInfo &sourceDir : cacheDir.entryInfoList(QDir::Dirs | QDir::NoDotAndDotDot))
++    {
++        if (sourceDir.fileName() == "mangalists" || sourceDir.fileName() == "sources")
++            continue;
++        const QDir source(sourceDir.absoluteFilePath());
++        for (const QFileInfo &mangaDir : source.entryInfoList(QDir::Dirs | QDir::NoDotAndDotDot))
++            for (const char *name : {"mangainfo.dat", "progress.dat"})
++                if (QFile::exists(mangaDir.absoluteFilePath() + "/" + name))
++                    copy(sourceDir.fileName() + "/" + mangaDir.fileName() + "/" + name);
++    }
++
++    QMessageBox::information(this, QStringLiteral("Backup"),
++                             QStringLiteral("%1 files saved in %2").arg(copied).arg(kBackupDir));
++}
++
++void SettingsDialog::on_pushButtonRestoreData_clicked()
++{
++    const QDir backupDir{QString(kBackupDir)};
++    if (!backupDir.exists())
++    {
++        QMessageBox::information(this, QStringLiteral("Restore"),
++                                 QStringLiteral("There is no backup in %1").arg(kBackupDir));
++        return;
++    }
++
++    if (QMessageBox::question(this, QStringLiteral("Restore"),
++                              QStringLiteral("Replace the current settings, favorites and progress with "
++                                             "the backup in %1?\n\nRestart the app afterwards."),
++                              QMessageBox::Yes | QMessageBox::No) != QMessageBox::Yes)
++        return;
++
++    int copied = 0;
++    auto copy = [&](const QString &relative)
++    {
++        const QString from = QString(kBackupDir) + "/" + relative;
++        const QString to = CONF.cacheDir + relative;
++        if (!QFile::exists(from))
++            return;
++        QDir().mkpath(QFileInfo(to).absolutePath());
++        QFile::remove(to);
++        if (QFile::copy(from, to))
++            copied++;
++    };
++
++    for (const char *name : {"settings.dat", "favorites.dat", "frontlight.dat", "cacheversion"})
++        copy(name);
++    const QDir cacheDir(CONF.cacheDir);
++    for (const QFileInfo &sourceBackup : backupDir.entryInfoList(QDir::Dirs | QDir::NoDotAndDotDot))
++    {
++        if (sourceBackup.fileName() == "mangalists" || sourceBackup.fileName() == "sources")
++            continue;
++        const QDir sourceBackupDir(sourceBackup.absoluteFilePath());
++        for (const QFileInfo &mangaBackup : sourceBackupDir.entryInfoList(QDir::Dirs | QDir::NoDotAndDotDot))
++            for (const char *name : {"mangainfo.dat", "progress.dat"})
++                copy(sourceBackup.fileName() + "/" + mangaBackup.fileName() + "/" + name);
++    }
++
++    QMessageBox::information(this, QStringLiteral("Restore"),
++                             QStringLiteral("%1 files restored. Restart the app to use them.").arg(copied));
++}
+diff --git a/src/widgets/settingsdialog.h b/src/widgets/settingsdialog.h
+index 118b515..55d3499 100644
+--- a/src/widgets/settingsdialog.h
++++ b/src/widgets/settingsdialog.h
+@@ -43,6 +43,8 @@ signals:
+ private slots:
+     void on_pushButtonOk_clicked();
+     void on_pushButtonSourcesRepository_clicked();
++    void on_pushButtonBackupData_clicked();
++    void on_pushButtonRestoreData_clicked();
+ 
+ private:
+     Ui::SettingsDialog *ui;
+diff --git a/src/widgets/settingsdialog.ui b/src/widgets/settingsdialog.ui
+index d2bfd89..7f3964b 100644
+--- a/src/widgets/settingsdialog.ui
++++ b/src/widgets/settingsdialog.ui
+@@ -614,6 +614,30 @@ very long pages (requires clear cache)</string>
+          </property>
+         </widget>
+        </item>
++       <item>
++        <layout class="QHBoxLayout" name="horizontalLayoutBackupData">
++         <item>
++          <widget class="QPushButton" name="pushButtonBackupData">
++           <property name="focusPolicy">
++            <enum>Qt::NoFocus</enum>
++           </property>
++           <property name="text">
++            <string>Backup data</string>
++           </property>
++          </widget>
++         </item>
++         <item>
++          <widget class="QPushButton" name="pushButtonRestoreData">
++           <property name="focusPolicy">
++            <enum>Qt::NoFocus</enum>
++           </property>
++           <property name="text">
++            <string>Restore data</string>
++           </property>
++          </widget>
++         </item>
++        </layout>
++       </item>
+       </layout>
+      </widget>
+     </widget>
+-- 
+2.34.1
+

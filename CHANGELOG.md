@@ -201,6 +201,20 @@ Bundled sources (`umr/sources/`, installed to `bin/cache/sources/`):
 * **Cache size on the More button** — the Storage entry shows the cache size in MB; the dialog has
   the breakdown.
 
+
+## 13. Offline downloads, backup/restore and Sources overview (patches 0025–0026)
+
+* **Downloaded chapters kept** — the downloader marks the chapters it was asked for (`<chapter>_offline`
+  next to the pages); the startup eviction now skips a manga that has one, so the pages that get
+  evicted are the read cache, not the chapters downloaded to be read offline. Clear DL still lists
+  and deletes them by prefix.
+* **Backup data / Restore data** — in Settings: `settings.dat`, `favorites.dat`, `frontlight.dat`,
+  `cacheversion` and each manga's `mangainfo.dat` + `progress.dat` are copied to `/mnt/us/umr-backup`
+  (visible over USB) and can be put back (with a confirmation, then restart the app).
+* **Sources overview** — More → **Sources** lists the installed sources with language, on/off state,
+  the list's size and date (or “no list yet”) and base URL, and **Test** sends a request to the
+  selected source's base URL, reporting the HTTP status or the error.
+
 ---
 
 ## Known limitations

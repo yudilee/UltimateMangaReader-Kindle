@@ -1,0 +1,220 @@
+From 56ff7dc18d483ab1207a402ac721c2aef4d3db3b Mon Sep 17 00:00:00 2001
+From: yudilee <yudi@hartonomotor-group.com>
+Date: Wed, 16 Dec 2026 09:14:27 +0700
+Subject: [PATCH] Sources overview and test in the More menu
+
+More -> Sources lists the installed sources (name, language, on/off, version of the list: size and
+date of the mangalist file, base url) and can test the selected one: a HEAD-like request to its base
+url through the app's network manager, showing the HTTP status or the error.
+---
+ src/widgets/mainwidget.cpp | 100 +++++++++++++++++++++++++++++++++++++
+ src/widgets/mainwidget.h   |   1 +
+ src/widgets/menudialog.cpp |   5 ++
+ src/widgets/menudialog.h   |   2 +
+ src/widgets/menudialog.ui  |  10 ++++
+ 5 files changed, 118 insertions(+)
+
+diff --git a/src/widgets/mainwidget.cpp b/src/widgets/mainwidget.cpp
+index c796150..b6b27a3 100644
+--- a/src/widgets/mainwidget.cpp
++++ b/src/widgets/mainwidget.cpp
+@@ -2,6 +2,8 @@
+ 
+ #include <QBoxLayout>
+ #include <QCheckBox>
++#include <QFileInfo>
++#include <QListWidget>
+ #include <QDialog>
+ #include <QLabel>
+ #include <QMouseEvent>
+@@ -12,6 +14,8 @@
+ #include "utils.h"
+ 
+ #include "device.h"
++#include "downloadjobbase.h"
++#include "staticsettings.h"
+ #include "stacktrace.h"
+ 
+ #include "ui_mainwidget.h"
+@@ -795,6 +799,99 @@ void MainWidget::openDisplayDialog()
+     dlg.exec();
+ }
+ 
++void MainWidget::openSourcesDialog()
++{
++    QDialog dlg(this);
++    dlg.setWindowFlags(Qt::Popup);
++    dlg.setFixedWidth(qMax(360, width() * 94 / 100));
++
++    auto *vbox = new QVBoxLayout(&dlg);
++    vbox->setContentsMargins(16, 16, 16, 16);
++    vbox->setSpacing(10);
++
++    auto *title = new QLabel(QStringLiteral("Sources"), &dlg);
++    title->setStyleSheet(QStringLiteral(
++        "font-size: 11pt; font-weight: bold; border-bottom: 2px solid black; padding-bottom: 4px;"));
++    vbox->addWidget(title);
++
++    auto *list = new QListWidget(&dlg);
++    activateScroller(list);
++    for (const QString &name : core->sources->names())
++    {
++        auto source = core->sources->source(name);
++        if (!source)
++            continue;
++        const QFileInfo listFile(CONF.mangaListDir + name + QStringLiteral("_mangalist.dat"));
++        const QString listText =
++            listFile.exists()
++                ? QStringLiteral("list %1 MB, %2")
++                      .arg(listFile.size() / (1024 * 1024))
++                      .arg(listFile.lastModified().toString(QStringLiteral("dd MMM HH:mm")))
++                : QStringLiteral("no list yet");
++        auto *item = new QListWidgetItem(
++            QStringLiteral("%1 [%2]%3\n%4\n%5")
++                .arg(name, core->sources->languageOf(name),
++                     core->sources->isEnabled(name) ? QString() : QStringLiteral(" (off)"), listText, source->baseUrl),
++            list);
++        item->setData(Qt::UserRole, name);
++    }
++    vbox->addWidget(list, 1);
++
++    auto *result = new QLabel(QStringLiteral("Select a source and Test it (HTTP request to its base url)."), &dlg);
++    result->setWordWrap(true);
++    vbox->addWidget(result);
++
++    auto *btnRow = new QHBoxLayout();
++    auto *btnTest = new QPushButton(QStringLiteral("Test"), &dlg);
++    auto *btnDone = new QPushButton(QStringLiteral("Done"), &dlg);
++    btnTest->setProperty("type", "pager");
++    btnDone->setProperty("type", "primary");
++    btnTest->setFocusPolicy(Qt::NoFocus);
++    btnDone->setFocusPolicy(Qt::NoFocus);
++    btnTest->setFixedHeight(SIZES.buttonSize + 4);
++    btnDone->setFixedHeight(SIZES.buttonSize + 4);
++    btnRow->addWidget(btnTest);
++    btnRow->addWidget(btnDone);
++    vbox->addLayout(btnRow);
++
++    connect(btnTest, &QPushButton::clicked, &dlg,
++            [this, list, result, &dlg]()
++            {
++                auto *item = list->currentItem();
++                if (!item)
++                {
++                    result->setText(QStringLiteral("Select a source first."));
++                    return;
++                }
++                const QString name = item->data(Qt::UserRole).toString();
++                auto source = core->sources->source(name);
++                if (!source)
++                    return;
++                DownloadRequest request;
++                request.url = source->baseUrl;
++                request.headOnly = true;
++                request.timeout = 8000;
++                request.maxRetries = 0;
++                result->setText(QStringLiteral("Testing %1…").arg(name));
++                auto job = core->networkManager->download(request);
++                connect(job.data(), &DownloadJobBase::completed, &dlg,
++                        [job, result, name]()
++                        {
++                            result->setText(QStringLiteral("%1: HTTP %2").arg(name).arg(job->httpStatus));
++                        });
++                connect(job.data(), &DownloadJobBase::downloadError, &dlg,
++                        [job, result, name]()
++                        {
++                            result->setText(QStringLiteral("%1: %2").arg(name, job->error.message));
++                        });
++            });
++    connect(btnDone, &QPushButton::clicked, &dlg, &QDialog::accept);
++
++    dlg.adjustSize();
++    dlg.move(x() + (width() - dlg.width()) / 2, y() + (height() - dlg.height()) / 2);
++    dlg.exec();
++}
++
+ void MainWidget::applyWifiSaver(bool enteringReader)
+ {
+     if (!enteringReader)
+@@ -1190,6 +1287,9 @@ void MainWidget::menuDialogButtonPressed(MenuButton button)
+         case UpdateMangaListsButton:
+             updateMangaListsDialog->open();
+             break;
++        case SourcesButton:
++            openSourcesDialog();
++            break;
+         case ScreenshotButton:
+             takeScreenshot();
+             break;
+diff --git a/src/widgets/mainwidget.h b/src/widgets/mainwidget.h
+index 01b331c..962c178 100644
+--- a/src/widgets/mainwidget.h
++++ b/src/widgets/mainwidget.h
+@@ -86,6 +86,7 @@ private:
+     void updateDitheringMode();
+     void applyWifiSaver(bool enteringReader);
+     void openDisplayDialog();
++    void openSourcesDialog();
+ 
+     void timerTick();
+     void onSuspend();
+diff --git a/src/widgets/menudialog.cpp b/src/widgets/menudialog.cpp
+index 625970b..1e86031 100644
+--- a/src/widgets/menudialog.cpp
++++ b/src/widgets/menudialog.cpp
+@@ -69,6 +69,11 @@ void MenuDialog::on_pushButtonUpdateMangaList_clicked()
+     done(UpdateMangaListsButton);
+ }
+ 
++void MenuDialog::on_pushButtonSources_clicked()
++{
++    done(SourcesButton);
++}
++
+ void MenuDialog::on_pushButtonScreenshot_clicked()
+ {
+     emit screenshotClicked();
+diff --git a/src/widgets/menudialog.h b/src/widgets/menudialog.h
+index 4b50645..8c9201d 100644
+--- a/src/widgets/menudialog.h
++++ b/src/widgets/menudialog.h
+@@ -13,6 +13,7 @@ enum MenuButton
+     ClearDownloadsButton,
+     AboutButton,
+     UpdateMangaListsButton,
++    SourcesButton,
+     ScreenshotButton
+ };
+ 
+@@ -35,6 +36,7 @@ private slots:
+     void on_pushButtonSettings_clicked();
+     void on_pushButtonClearDownloads_clicked();
+     void on_pushButtonUpdateMangaList_clicked();
++    void on_pushButtonSources_clicked();
+ 
+     void on_pushButtonScreenshot_clicked();
+     void on_pushButtonAbout_clicked();
+diff --git a/src/widgets/menudialog.ui b/src/widgets/menudialog.ui
+index 1d404b5..b4d6368 100644
+--- a/src/widgets/menudialog.ui
++++ b/src/widgets/menudialog.ui
+@@ -166,6 +166,16 @@
+      </property>
+     </widget>
+    </item>
++   <item>
++    <widget class="QPushButton" name="pushButtonSources">
++     <property name="focusPolicy">
++      <enum>Qt::NoFocus</enum>
++     </property>
++     <property name="text">
++      <string>Sources</string>
++     </property>
++    </widget>
++   </item>
+    <item>
+     <widget class="QPushButton" name="pushButtonScreenshot">
+      <property name="focusPolicy">
+-- 
+2.34.1
+
