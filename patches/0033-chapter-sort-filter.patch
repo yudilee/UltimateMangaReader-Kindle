@@ -1,0 +1,316 @@
+From 5556a04f92687cca5bb9e3c5d3d9bdf9517fb7fb Mon Sep 17 00:00:00 2001
+From: yudilee <yudi@hartonomotor-group.com>
+Date: Wed, 16 Dec 2026 10:12:26 +0700
+Subject: [PATCH] Chapters of the manga page: sort and filter, in a sheet
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+The chapter list has a Sort & Filter button on its header that opens a clean popup (the same pill
+style as the Read sheet): Sort = Newest first / Oldest first; Show = All / Downloaded / Unread. The
+list rebuilds on every tap (the header reads e.g. '12 of 120 Chapters · Newest first · Downloaded'),
+the chapter click uses the chapter index stored in the item (so it is right under any order/filter),
+an empty filter result shows a hint row, and the pagination follows the shown rows.
+---
+ src/widgets/mangainfowidget.cpp | 238 ++++++++++++++++++++++++++------
+ src/widgets/mangainfowidget.h   |   5 +
+ 2 files changed, 202 insertions(+), 41 deletions(-)
+
+diff --git a/src/widgets/mangainfowidget.cpp b/src/widgets/mangainfowidget.cpp
+index e879acb..2a1c757 100644
+--- a/src/widgets/mangainfowidget.cpp
++++ b/src/widgets/mangainfowidget.cpp
+@@ -101,6 +101,28 @@ void MangaInfoWidget::adjustUI()
+         QStringLiteral("border: 2px solid black; background: white; color: #666666; font-size: 8pt;"));
+ 
+     ui->labelMangaInfoTitle->setStyleSheet(QStringLiteral("font-size: 10.5pt; font-weight: bold;"));
++    // the chapters header gets a Sort & Filter button next to it
++    if (auto *vbox = qobject_cast<QBoxLayout *>(ui->labelChaptersHeader->parentWidget()->layout()))
++    {
++        const int idx = vbox->indexOf(ui->labelChaptersHeader);
++        if (idx >= 0)
++        {
++            QLayoutItem *labelItem = vbox->takeAt(idx);
++            auto *row = new QHBoxLayout();
++            row->setSpacing(8);
++            row->addWidget(labelItem->widget(), 1);
++            delete labelItem;
++            pushButtonChapterSort = new QPushButton(QStringLiteral("Sort & Filter"),
++                                                    ui->labelChaptersHeader->parentWidget());
++            pushButtonChapterSort->setFocusPolicy(Qt::NoFocus);
++            pushButtonChapterSort->setProperty("type", "pager");
++            pushButtonChapterSort->setFixedHeight(SIZES.buttonSize);
++            row->addWidget(pushButtonChapterSort);
++            vbox->insertLayout(idx, row);
++            connect(pushButtonChapterSort, &QPushButton::clicked, this, &MangaInfoWidget::openChapterSortDialog);
++        }
++    }
++
+     ui->labelChaptersHeader->setStyleSheet(
+         QStringLiteral("font-size: 9pt; font-weight: bold; padding: 6px 12px 2px 12px;"));
+     ui->pushButtonToggleSummary->setStyleSheet(QStringLiteral("font-size: 7.5pt; font-weight: bold;"));
+@@ -202,42 +224,7 @@ void MangaInfoWidget::updateCover()
+ 
+ void MangaInfoWidget::updateInfos()
+ {
+-    // Read chapters are grey and unread ones are bold (Mihon's cue), and a chapter whose pages are
+-    // all on disk gets a check mark. The page files are named <hash of the chapter url>_<n>.jpg, so
+-    // one listing of the images directory tells which chapters have pages.
+-    ReadingProgress progress(currentmanga->sourceName, currentmanga->url);
+-    // without a progress file every chapter counts as unread (the default index would say chapter 0)
+-    const bool hasProgress = progress.deserialize(currentmanga->sourceName, currentmanga->url);
+-    QHash<QString, int> pagesOnDisk;
+-    const QDir imagesDir(CONF.mangaimagesdir(currentmanga->sourceName, currentmanga->url));
+-    for (const QString &file : imagesDir.entryList(QDir::Files))
+-        pagesOnDisk[file.section('_', 0, 0)]++;
+-
+-    auto *model = new QStandardItemModel(this);
+-    for (int i = currentmanga->chapters.size() - 1; i >= 0; i--)
+-    {
+-        const auto &chapter = currentmanga->chapters[i];
+-        const bool read = hasProgress && i <= progress.index.chapter;
+-
+-        const QString hash = CONF.pagefilename(chapter.chapterUrl, 0).section('_', 0, 0);
+-        const bool downloaded = chapter.pagesLoaded && !chapter.pages.isEmpty() &&
+-                                pagesOnDisk.value(hash) >= chapter.pages.count();
+-
+-        auto *item = new QStandardItem(QStringLiteral("%1%2: %3")
+-                                           .arg(downloaded ? QStringLiteral("✓ ") : QString())
+-                                           .arg(i + 1)
+-                                           .arg(chapter.chapterTitle));
+-        QFont font = item->font();
+-        font.setBold(!read);
+-        item->setFont(font);
+-        item->setForeground(read ? QColor(120, 120, 120) : QColor(Qt::black));
+-        model->appendRow(item);
+-    }
+-
+-    if (ui->listViewChapters->model() != nullptr)
+-        ui->listViewChapters->model()->deleteLater();
+-
+-    ui->listViewChapters->setModel(model);
++    updateChapterList();
+ 
+     ui->labelMangaInfoTitle->setText(currentmanga->title);
+ 
+@@ -250,10 +237,6 @@ void MangaInfoWidget::updateInfos()
+     summaryExpanded = false;
+     updateSummaryState();
+ 
+-    ui->labelChaptersHeader->setText(
+-        currentmanga->chapters.isEmpty()
+-            ? QStringLiteral("No Chapters")
+-            : QStringLiteral("%1 Chapters").arg(currentmanga->chapters.count()));
+ 
+     ui->scrollAreaMangaInfoSummary->verticalScrollBar()->setValue(0);
+     ui->listViewChapters->verticalScrollBar()->setValue(0);
+@@ -330,7 +313,11 @@ void MangaInfoWidget::on_toolButtonAddFavorites_clicked()
+ 
+ void MangaInfoWidget::on_listViewChapters_clicked(const QModelIndex &index)
+ {
+-    emit readMangaClicked({static_cast<int>(currentmanga->chapters.count() - 1 - index.row()), 0});
++    const QVariant id = index.data(Qt::UserRole);
++    if (!id.isValid())
++        return;
++    const int chapter = id.toInt();
++    emit readMangaClicked({qBound(0, chapter, static_cast<int>(currentmanga->chapters.count()) - 1), 0});
+ }
+ 
+ void MangaInfoWidget::on_pushButtonReadLatest_clicked()
+@@ -725,3 +712,172 @@ void MangaInfoWidget::openReadStateDialog()
+ 
+     dlg.exec();
+ }
++
++void MangaInfoWidget::updateChapterList()
++{
++    if (!currentmanga)
++        return;
++
++    // Read chapters are grey and unread ones are bold (Mihon's cue), and a chapter whose pages are
++    // all on disk gets a check mark. The page files are named <hash of the chapter url>_<n>.jpg, so
++    // one listing of the images directory tells which chapters have pages.
++    ReadingProgress progress(currentmanga->sourceName, currentmanga->url);
++    // without a progress file every chapter counts as unread (the default index would say chapter 0)
++    const bool hasProgress = progress.deserialize(currentmanga->sourceName, currentmanga->url);
++    QHash<QString, int> pagesOnDisk;
++    const QDir imagesDir(CONF.mangaimagesdir(currentmanga->sourceName, currentmanga->url));
++    for (const QString &file : imagesDir.entryList(QDir::Files))
++        pagesOnDisk[file.section('_', 0, 0)]++;
++
++    auto *model = new QStandardItemModel(this);
++    const int total = currentmanga->chapters.size();
++    const int step = chaptersNewestFirst ? -1 : 1;
++    const int start = chaptersNewestFirst ? total - 1 : 0;
++    for (int i = start; i >= 0 && i < total; i += step)
++    {
++        const auto &chapter = currentmanga->chapters[i];
++        const bool read = hasProgress && i <= progress.index.chapter;
++
++        const QString hash = CONF.pagefilename(chapter.chapterUrl, 0).section('_', 0, 0);
++        const bool downloaded = chapter.pagesLoaded && !chapter.pages.isEmpty() &&
++                                pagesOnDisk.value(hash) >= chapter.pages.count();
++
++        if (chaptersFilter == 1 && !downloaded)
++            continue;
++        if (chaptersFilter == 2 && read)
++            continue;
++
++        auto *item = new QStandardItem(QStringLiteral("%1%2: %3")
++                                           .arg(downloaded ? QStringLiteral("✓ ") : QString())
++                                           .arg(i + 1)
++                                           .arg(chapter.chapterTitle));
++        item->setData(i, Qt::UserRole);
++        QFont font = item->font();
++        font.setBold(!read);
++        item->setFont(font);
++        item->setForeground(read ? QColor(120, 120, 120) : QColor(Qt::black));
++        model->appendRow(item);
++    }
++
++    if (model->rowCount() == 0 && total > 0)
++    {
++        auto *empty = new QStandardItem(chaptersFilter == 1 ? QStringLiteral("No chapters downloaded yet.")
++                                                            : QStringLiteral("All chapters are read."));
++        empty->setFlags(Qt::NoItemFlags);
++        empty->setForeground(QColor(120, 120, 120));
++        model->appendRow(empty);
++    }
++
++    if (ui->listViewChapters->model() != nullptr)
++        ui->listViewChapters->model()->deleteLater();
++    ui->listViewChapters->setModel(model);
++
++    if (total == 0)
++    {
++        ui->labelChaptersHeader->setText(QStringLiteral("No Chapters"));
++    }
++    else
++    {
++        QStringList parts;
++        if (model->rowCount() != total)
++            parts << QStringLiteral("%1 of %2 Chapters").arg(model->rowCount()).arg(total);
++        else
++            parts << QStringLiteral("%1 Chapters").arg(total);
++        parts << QStringLiteral("%1 first").arg(chaptersNewestFirst ? QStringLiteral("Newest")
++                                                                   : QStringLiteral("Oldest"));
++        if (chaptersFilter == 1)
++            parts << QStringLiteral("Downloaded");
++        else if (chaptersFilter == 2)
++            parts << QStringLiteral("Unread");
++        ui->labelChaptersHeader->setText(parts.join(QStringLiteral(" · ")));
++    }
++
++    updateChapterPagination();
++    QTimer::singleShot(0, this, &MangaInfoWidget::updateChapterPagination);
++}
++
++void MangaInfoWidget::openChapterSortDialog()
++{
++    if (!currentmanga)
++        return;
++
++    QDialog dlg(this);
++    dlg.setWindowFlags(Qt::Popup);
++    dlg.setFixedWidth(qMax(340, width() * 88 / 100));
++    auto *vbox = new QVBoxLayout(&dlg);
++    vbox->setContentsMargins(16, 16, 16, 16);
++    vbox->setSpacing(10);
++
++    auto *title = new QLabel(QStringLiteral("Chapters — Sort & Filter"), &dlg);
++    title->setStyleSheet(QStringLiteral(
++        "font-size: 11pt; font-weight: bold; border-bottom: 2px solid black; padding-bottom: 4px;"));
++    vbox->addWidget(title);
++
++    auto stylePill = [](QPushButton *btn, bool active)
++    {
++        btn->setProperty("type", active ? "primary" : "pager");
++        btn->style()->unpolish(btn);
++        btn->style()->polish(btn);
++    };
++
++    auto *sortLbl = new QLabel(QStringLiteral("Sort"), &dlg);
++    sortLbl->setStyleSheet(QStringLiteral("font-size: 8.5pt; font-weight: bold;"));
++    vbox->addWidget(sortLbl);
++    auto *sortRow = new QHBoxLayout();
++    auto *btnNewest = new QPushButton(QStringLiteral("Newest first"), &dlg);
++    auto *btnOldest = new QPushButton(QStringLiteral("Oldest first"), &dlg);
++    for (auto *b : {btnNewest, btnOldest})
++    {
++        b->setFocusPolicy(Qt::NoFocus);
++        b->setFixedHeight(SIZES.buttonSize + 2);
++        sortRow->addWidget(b);
++    }
++    vbox->addLayout(sortRow);
++
++    auto *showLbl = new QLabel(QStringLiteral("Show"), &dlg);
++    showLbl->setStyleSheet(QStringLiteral("font-size: 8.5pt; font-weight: bold;"));
++    vbox->addWidget(showLbl);
++    auto *showRow = new QHBoxLayout();
++    auto *btnAll = new QPushButton(QStringLiteral("All"), &dlg);
++    auto *btnDownloaded = new QPushButton(QStringLiteral("Downloaded"), &dlg);
++    auto *btnUnread = new QPushButton(QStringLiteral("Unread"), &dlg);
++    for (auto *b : {btnAll, btnDownloaded, btnUnread})
++    {
++        b->setFocusPolicy(Qt::NoFocus);
++        b->setFixedHeight(SIZES.buttonSize + 2);
++        showRow->addWidget(b);
++    }
++    vbox->addLayout(showRow);
++
++    auto refreshPills = [&]()
++    {
++        stylePill(btnNewest, chaptersNewestFirst);
++        stylePill(btnOldest, !chaptersNewestFirst);
++        stylePill(btnAll, chaptersFilter == 0);
++        stylePill(btnDownloaded, chaptersFilter == 1);
++        stylePill(btnUnread, chaptersFilter == 2);
++    };
++    refreshPills();
++
++    auto apply = [&]()
++    {
++        refreshPills();
++        updateChapterList();
++    };
++    connect(btnNewest, &QPushButton::clicked, &dlg, [&]() { chaptersNewestFirst = true; apply(); });
++    connect(btnOldest, &QPushButton::clicked, &dlg, [&]() { chaptersNewestFirst = false; apply(); });
++    connect(btnAll, &QPushButton::clicked, &dlg, [&]() { chaptersFilter = 0; apply(); });
++    connect(btnDownloaded, &QPushButton::clicked, &dlg, [&]() { chaptersFilter = 1; apply(); });
++    connect(btnUnread, &QPushButton::clicked, &dlg, [&]() { chaptersFilter = 2; apply(); });
++
++    auto *btnDone = new QPushButton(QStringLiteral("Done"), &dlg);
++    btnDone->setProperty("type", "primary");
++    btnDone->setFocusPolicy(Qt::NoFocus);
++    btnDone->setFixedHeight(SIZES.buttonSize + 4);
++    connect(btnDone, &QPushButton::clicked, &dlg, &QDialog::accept);
++    vbox->addWidget(btnDone);
++
++    dlg.adjustSize();
++    dlg.move(x() + (width() - dlg.width()) / 2, y() + (height() - dlg.height()) / 2);
++    dlg.exec();
++}
+diff --git a/src/widgets/mangainfowidget.h b/src/widgets/mangainfowidget.h
+index 8d2ab86..52f9641 100644
+--- a/src/widgets/mangainfowidget.h
++++ b/src/widgets/mangainfowidget.h
+@@ -60,11 +60,16 @@ private:
+     QPushButton *pushButtonClearDownloads = nullptr;
+     QPushButton *pushButtonBookmarks = nullptr;
+     QPushButton *pushButtonReadState = nullptr;
++    QPushButton *pushButtonChapterSort = nullptr;
++    bool chaptersNewestFirst = true;
++    int chaptersFilter = 0;  // 0 = all, 1 = downloaded, 2 = unread
+ 
+     void adjustUI();
+     void openClearDownloadsDialog();
+     void openBookmarksDialog();
+     void openReadStateDialog();
++    void openChapterSortDialog();
++    void updateChapterList();
+     void updateClearDownloadsButton();
+ 
+     void updateInfos();
+-- 
+2.34.1
+

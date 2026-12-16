@@ -269,6 +269,18 @@ published that way is installed on the next check.
   (no more duplicates). Released as **v0.4.0-kindle** on GitHub with
   `dist/UltimateMangaReader-kindle.zip`.
 
+
+## 19. Chapter list sort & filter (patch 0033)
+
+* The manga page's chapter header has a **Sort & Filter** button opening a sheet:
+  **Sort** = *Newest first* (default) / *Oldest first*; **Show** = *All* / *Downloaded* / *Unread*.
+  The list rebuilds on every tap; the header shows the active state (`12 of 120 Chapters · Newest
+  first · Downloaded`), the pagination counts the shown rows, and an empty filter shows a hint row.
+* The chapter rows now carry their chapter index, so opening a chapter is right under any sort or
+  filter.
+* The chapter actions (Marks, Read, Sort & Filter) are pill buttons with the same popup-sheet style
+  as the reader's Read sheet.
+
 ---
 
 ## Known limitations
