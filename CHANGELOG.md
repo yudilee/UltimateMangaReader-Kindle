@@ -131,11 +131,11 @@ Bundled sources (`umr/sources/`, installed to `bin/cache/sources/`):
 
 ## 9. Packaging
 
-* `make-release.sh` → `dist/UltimateMangaReader-kindle.zip` (≈45 MB): `extensions/umr` without the
+* `make-release.sh` → `dist/UltimateMangaReader-kindle.zip` (≈28 MB): `extensions/umr` without the
   device cache, `documents/umr.sh` + cover, `README.md`. Copy both folders to the Kindle's root,
   restart once, tap the tile.
 * `INSTALL.md` with the install steps, reading tips, blocked-source workaround and storage notes.
-* `patches/` holds the 19 incremental patches of the port; `PROGRESS.md` is the working log.
+* `patches/` holds the incremental patches of the port (32 so far); `PROGRESS.md` is the working log.
 
 
 ## 10. Reading and library upgrades (patch 0020)
@@ -156,7 +156,7 @@ Bundled sources (`umr/sources/`, installed to `bin/cache/sources/`):
 * **Multi-Kindle launcher** — the launcher probes the backlight node and picks the DPI target from
   the framebuffer width (PW5 150, 145, 120), so the same bundle works on more Kindles.
 * **Slimmer release zip** — drops the unused full-version `.so` duplicates and `.git`, roughly
-  halving the download (~45 MB → ~24 MB). `common.nextData(html)` for Next.js sources.
+  halving the download at the time (~45 MB → ~24 MB; ~28 MB with the later sources and features). `common.nextData(html)` for Next.js sources.
 
 
 ## 11. Downloads, Wi-Fi, display and reading preferences (patches 0021–0023)
@@ -260,16 +260,22 @@ published that way is installed on the next check.
 * **Pause/Resume downloads** — a Pause button in the Download Status dialog: running image downloads
   finish, the rest wait; Resume continues from where it stopped. Retry failed as before.
 
+
+## 18. Release v0.4.0-kindle (patch 0032)
+
+* **Backup/Restore includes `bookmarks.dat`** (the bookmarks were added after the backup feature, so
+  they were missing from the backup/restore lists).
+* CHANGELOG: current zip size (~28 MB), the number of patches, and one list of the removed sources
+  (no more duplicates). Released as **v0.4.0-kindle** on GitHub with
+  `dist/UltimateMangaReader-kindle.zip`.
+
 ---
 
 ## Known limitations
 
-* **MangaRead.org** answers 503 to this network (Cloudflare) — needs the proxy.
-* **Komik AV** chapter list is JavaScript (Next payload), no links in the HTML; the list works.
-* **MG Komik / Sekte Komik** are unreachable from the development host (403), so their chapter and
-  page selectors could not be verified there; the device log shows their errors.
 * **Removed** because they don't work here: **MangaRead.org** (503 from Cloudflare), **Komik AV**
-  (chapter list is a JS payload), **Sekte Komik** (Cloudflare challenge). **Komiknesia / Komiku /
-  MangaFire** were evaluated and skipped too: AJAX/scripted readers or a Nuxt app.
+  (chapter list is a JS payload; it is a Qwik app), **Sekte Komik** (Cloudflare challenge).
+  **Komiknesia / Komiku / MangaFire** were evaluated and skipped too: AJAX/scripted readers or a
+  Nuxt app.
 * Amazon removed Kindlets (`.azw2`) in 5.16.2, so a third-party app cannot be a library tile of
   its own — the scriptlet tile is the route that works.

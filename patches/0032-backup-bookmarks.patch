@@ -1,0 +1,35 @@
+From 1f5891f4227cdfb8bc9b7c664e01cda018cdb485 Mon Sep 17 00:00:00 2001
+From: yudilee <yudi@hartonomotor-group.com>
+Date: Wed, 16 Dec 2026 10:00:44 +0700
+Subject: [PATCH] Backup/Restore includes bookmarks.dat
+
+The bookmarks (0028) were added after the backup lists (0025), so the backup skipped them.
+---
+ src/widgets/settingsdialog.cpp | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/src/widgets/settingsdialog.cpp b/src/widgets/settingsdialog.cpp
+index fb70b82..80b0fce 100644
+--- a/src/widgets/settingsdialog.cpp
++++ b/src/widgets/settingsdialog.cpp
+@@ -314,7 +314,7 @@ void SettingsDialog::on_pushButtonBackupData_clicked()
+             continue;
+         const QDir source(sourceDir.absoluteFilePath());
+         for (const QFileInfo &mangaDir : source.entryInfoList(QDir::Dirs | QDir::NoDotAndDotDot))
+-            for (const char *name : {"mangainfo.dat", "progress.dat"})
++            for (const char *name : {"mangainfo.dat", "progress.dat", "bookmarks.dat"})
+                 if (QFile::exists(mangaDir.absoluteFilePath() + "/" + name))
+                     copy(sourceDir.fileName() + "/" + mangaDir.fileName() + "/" + name);
+     }
+@@ -361,7 +361,7 @@ void SettingsDialog::on_pushButtonRestoreData_clicked()
+             continue;
+         const QDir sourceBackupDir(sourceBackup.absoluteFilePath());
+         for (const QFileInfo &mangaBackup : sourceBackupDir.entryInfoList(QDir::Dirs | QDir::NoDotAndDotDot))
+-            for (const char *name : {"mangainfo.dat", "progress.dat"})
++            for (const char *name : {"mangainfo.dat", "progress.dat", "bookmarks.dat"})
+                 copy(sourceBackup.fileName() + "/" + mangaBackup.fileName() + "/" + name);
+     }
+ 
+-- 
+2.34.1
+
