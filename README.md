@@ -26,6 +26,18 @@ This project is a Kindle port of **[UltimateMangaReader](https://github.com/Rain
 
 ---
 
+## Screenshots
+
+<p align="center">
+  <img src="assets/screenshots/library-grid.jpg" alt="Library 3-Column Cover Grid" width="240" />
+  &nbsp;
+  <img src="assets/screenshots/browse-sources.png" alt="Language-Grouped Source Picker" width="240" />
+  &nbsp;
+  <img src="assets/screenshots/reader-hud.jpg" alt="Reader HUD with Frontlight & Panel Controls" width="240" />
+</p>
+
+---
+
 ## Features
 
 - **Mihon-Inspired E-Ink UI:** Clean 4-tab navigation (**Library**, **Browse**, **Updates**, **More**) tuned for 300 DPI grayscale displays (`2.0x` DPR scaling while manga pages render at full native resolution).

@@ -158,6 +158,34 @@ Bundled sources (`umr/sources/`, installed to `bin/cache/sources/`):
 * **Slimmer release zip** — drops the unused full-version `.so` duplicates and `.git`, roughly
   halving the download (~45 MB → ~24 MB). `common.nextData(html)` for Next.js sources.
 
+
+## 11. Downloads, Wi-Fi, display and reading preferences (patches 0021–0023)
+
+* **Source updates on open (0021)** — the repository check that already ran at startup now applies
+  the changes without asking (`autoUpdateSources`, default on; a checkbox in Settings); bundled
+  sources are still merged into the installed set at every launch.
+* **Library grid (0022)** — the 3-column grid is computed on show, so the first open matches the
+  later ones.
+* **Download dialog (0023)** — no clipped text: shorter labels, wrapping, a 88 %-wide auto-height
+  dialog.
+* **Download eviction** — the 150 MB page-image eviction that used to run during a batch download (and
+  delete chapters that were being downloaded) is gone; downloads stop at a **100 MB free-space
+  floor** and old pages are only evicted at startup when the device is actually low on space.
+* **Offline Wi-Fi prompt** — `Off / Ask / Auto`: asking once per reading session when a fully
+  downloaded chapter (or a Local `.cbz`) is opened with Wi-Fi on, with *Turn Off Wi-Fi*, *Always
+  Auto* and *Keep On*; Wi-Fi comes back when leaving the reader.
+* **Per-chapter cleaner** — **Clear DL** in the Manga Info page lists the downloaded chapters with
+  *Clear Read*, *Delete Checked* and *Clear All*.
+* **Quick Display & Light popup** — a **☀** button in the header (from Library, Browse, Updates,
+  Manga Info): Brightness 0–24, Warmth 0–24, Contrast/Gamma −10..+10 and Crisp Ink, live and in sync
+  with the reader.
+* **Reading preferences** — a **Read** sheet in the reader bottom bar: **RTL (Manga) / LTR (Comic)**
+  (also sets tap/swipe direction), **Fit Screen / Full Width (Paged) / Webtoon (Smart Paged)**,
+  Guided View, auto-split spreads and Crisp Ink. The webtoon mode scales the strip to the full width
+  and cuts it at the nearest clean horizontal gutter within the bottom 22 % of each screen (10 %
+  overlap when there is none), so panels are stepped by tap on e-ink.
+* **README** gained three screenshots (library grid, source picker, reader HUD).
+
 ---
 
 ## Known limitations

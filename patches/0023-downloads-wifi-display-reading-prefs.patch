@@ -1,0 +1,1345 @@
+From 3ce5e8db6475315582cdeb0081a6c087b63ad160 Mon Sep 17 00:00:00 2001
+From: yudilee <yudi@hartonomotor-group.com>
+Date: Wed, 16 Dec 2026 08:46:33 +0700
+Subject: [PATCH] Fix download dialog & eviction, add offline Wi-Fi prompt,
+ per-chapter cleaner, global Display popup, and unified Reading Preferences
+ with smart paged webtoon
+
+---
+ src/downloadfilejob.cpp              |  11 +-
+ src/paneldetector.cpp                |  86 ++++++++
+ src/paneldetector.h                  |   6 +
+ src/settings.cpp                     |  16 +-
+ src/settings.h                       |   8 +-
+ src/utils.h                          |   2 +-
+ src/widgets/downloadstatusdialog.cpp |  49 ++++-
+ src/widgets/mainwidget.cpp           | 294 +++++++++++++++++++++++++--
+ src/widgets/mainwidget.h             |   3 +
+ src/widgets/mangainfowidget.cpp      | 198 ++++++++++++++++++
+ src/widgets/mangainfowidget.h        |   5 +
+ src/widgets/mangareaderwidget.cpp    | 215 +++++++++++++++++---
+ src/widgets/mangareaderwidget.h      |   5 +-
+ src/widgets/settingsdialog.cpp       |  54 ++++-
+ src/widgets/settingsdialog.h         |   5 +-
+ 15 files changed, 884 insertions(+), 73 deletions(-)
+
+diff --git a/src/downloadfilejob.cpp b/src/downloadfilejob.cpp
+index f4b9039..b1508bc 100644
+--- a/src/downloadfilejob.cpp
++++ b/src/downloadfilejob.cpp
+@@ -28,16 +28,9 @@ void DownloadFileJob::startAttempt()
+         return;
+     }
+ 
+-    // A walk of the cache is too costly per file: every so often keep the page images within the cap.
+-    static int downloadsSinceEviction = 0;
+-    if (++downloadsSinceEviction >= 200)
+-    {
+-        downloadsSinceEviction = 0;
+-        evictOldImages(CacheImagesLimitMb);
+-    }
+-
+     // The userstore is small: filling it up would break the app's own writes (settings, progress,
+-    // infos) as well, so every download stops once the reserve is used up.
++    // infos) as well, so every download stops once the reserve is used up. Never evict cached page
++    // images mid-download (that used to delete chapters from an active batch download!).
+     const qint64 freeMb = getFreeSpace();
+     if (freeMb < StorageMinFreeMb)
+     {
+diff --git a/src/paneldetector.cpp b/src/paneldetector.cpp
+index cd53782..30f1307 100644
+--- a/src/paneldetector.cpp
++++ b/src/paneldetector.cpp
+@@ -306,3 +306,89 @@ QVector<QRect> detectMangaPanels(const QImage &image, bool rightToLeft)
+ 
+     return result;
+ }
++
++QVector<QRect> sliceVerticalStrip(const QImage &image, const QSize &viewportSize, bool smartGutter)
++{
++    QVector<QRect> slices;
++    if (image.isNull() || image.width() < 32 || image.height() < 32 ||
++        viewportSize.width() <= 0 || viewportSize.height() <= 0)
++        return slices;
++
++    // Height of one screenful in image pixels when scaled to full viewport width
++    const int sliceH = qMax(64, qRound(image.width() * double(viewportSize.height()) / double(viewportSize.width())));
++    if (image.height() <= sliceH * 108 / 100)
++        return slices;
++
++    const QImage gray = (image.format() == QImage::Format_Grayscale8)
++                            ? image
++                            : image.convertToFormat(QImage::Format_Grayscale8);
++
++    // Checks whether row y is a clean uniform horizontal gutter (white, black, or solid grey band)
++    auto isUniformRow = [&gray](int y) -> bool
++    {
++        if (y < 0 || y >= gray.height())
++            return false;
++        const uchar *line = gray.constScanLine(y);
++        const int w = gray.width();
++        const int step = qMax(1, w / 96);
++        const uchar ref = line[0];
++        int diffs = 0;
++        const int maxDiffs = qMax(1, (w / step) * 3 / 100);
++        for (int x = 0; x < w; x += step)
++        {
++            if (std::abs(int(line[x]) - int(ref)) > 14)
++            {
++                if (++diffs > maxDiffs)
++                    return false;
++            }
++        }
++        return true;
++    };
++
++    const int overlapH = qMax(16, sliceH * 10 / 100);
++    const int searchWindow = qMax(24, sliceH * 22 / 100);
++    int y = 0;
++
++    while (y < image.height())
++    {
++        if (y + sliceH >= image.height())
++        {
++            const int startY = qMax(0, image.height() - sliceH);
++            slices.append(QRect(0, startY, image.width(), image.height() - startY));
++            break;
++        }
++
++        int cutY = y + sliceH;
++        bool foundGutter = false;
++        if (smartGutter)
++        {
++            // Scan upward from y + sliceH to find a clean gutter band (>= 4 consecutive uniform rows)
++            const int minSearchY = qMax(y + sliceH / 2, cutY - searchWindow);
++            int runLen = 0;
++            for (int row = cutY; row >= minSearchY; row--)
++            {
++                if (isUniformRow(row))
++                {
++                    if (++runLen >= 4)
++                    {
++                        cutY = row + 2;
++                        foundGutter = true;
++                        break;
++                    }
++                }
++                else
++                {
++                    runLen = 0;
++                }
++            }
++        }
++
++        slices.append(QRect(0, y, image.width(), qMax(1, cutY - y)));
++        if (foundGutter)
++            y = cutY;
++        else
++            y = qMax(y + 1, cutY - overlapH);
++    }
++
++    return slices.size() >= 2 ? slices : QVector<QRect>();
++}
+diff --git a/src/paneldetector.h b/src/paneldetector.h
+index f41912b..0944463 100644
+--- a/src/paneldetector.h
++++ b/src/paneldetector.h
+@@ -15,3 +15,9 @@ QVector<QRect> detectMangaPanels(const QImage &image, bool rightToLeft);
+ // Splits a wide double-page spread (width > height * 1.2) into two halves ordered by reading direction.
+ // Returns an empty list if the image is not a wide spread.
+ QVector<QRect> splitDoublePageSpread(const QImage &image, bool rightToLeft);
++
++// Slices a tall image (webtoon/manhwa strip or full-width page) into E-Ink screen-sized vertical pages.
++// When smartGutter is true, snaps each cut to the nearest uniform horizontal gutter within the bottom
++// ~22% of the viewport so speech bubbles and artwork are never sliced in half (falls back to 10% overlap).
++// Returns an empty list if the image already fits on one screen at full width.
++QVector<QRect> sliceVerticalStrip(const QImage &image, const QSize &viewportSize, bool smartGutter);
+diff --git a/src/settings.cpp b/src/settings.cpp
+index cbc7af7..d878dc0 100644
+--- a/src/settings.cpp
++++ b/src/settings.cpp
+@@ -25,6 +25,9 @@ void Settings::resetToDefaults()
+     autoSplitSpreads = true;
+     autoContrast = false;
+     wifiSaver = false;
++    wifiSaverMode = 1;  // Ask by default when reading offline chapters
++    readingDirectionRtl = true;
++    pageLayoutMode = 0;  // Fit Screen
+     autoUpdateSources = true;
+     hideErrorMessages = false;
+     tabAdvance = Right;
+@@ -94,7 +97,8 @@ QDataStream &operator<<(QDataStream &str, const Settings &m)
+         << m.buttonAdvance << m.mangaOrder << m.doublePageMode << m.trimPages << m.manhwaMode
+         << m.enabledMangaSources << m.ditheringMode << m.standbyWhenIdle << m.sourcesRepository
+         << m.flashCadence << m.pageGamma << m.readerFooter << m.proxy << m.dohEnabled << m.dohServer
+-        << m.pinnedSources << m.panelMode << m.autoSplitSpreads << m.autoContrast << m.wifiSaver << m.autoUpdateSources;
++        << m.pinnedSources << m.panelMode << m.autoSplitSpreads << m.autoContrast << m.wifiSaver
++        << m.autoUpdateSources << m.wifiSaverMode << m.readingDirectionRtl << m.pageLayoutMode;
+ 
+     return str;
+ }
+@@ -130,9 +134,19 @@ QDataStream &operator>>(QDataStream &str, Settings &m)
+     if (!str.atEnd())
+         str >> m.autoContrast;
+     if (!str.atEnd())
++    {
+         str >> m.wifiSaver;
++        if (m.wifiSaver)
++            m.wifiSaverMode = 2;
++    }
+     if (!str.atEnd())
+         str >> m.autoUpdateSources;
++    if (!str.atEnd())
++        str >> m.wifiSaverMode;
++    if (!str.atEnd())
++        str >> m.readingDirectionRtl;
++    if (!str.atEnd())
++        str >> m.pageLayoutMode;
+ 
+     return str;
+ }
+diff --git a/src/settings.h b/src/settings.h
+index 7540586..53d6e20 100644
+--- a/src/settings.h
++++ b/src/settings.h
+@@ -47,8 +47,14 @@ public:
+     bool autoSplitSpreads;
+     // Black/white-point histogram stretch ("Crisp Ink") for washed-out scans
+     bool autoContrast;
+-    // Turn Wi-Fi off while reading already-downloaded offline chapters
++    // Turn Wi-Fi off while reading already-downloaded offline chapters (legacy bool)
+     bool wifiSaver;
++    // 0 = Off, 1 = Ask when opening offline chapter, 2 = Auto turn off
++    int wifiSaverMode;
++    // Unified reading direction: true = RTL (Manga), false = LTR (Comic)
++    bool readingDirectionRtl;
++    // E-Ink page layout: 0 = Fit Screen, 1 = Full Width (Paged), 2 = Webtoon (Smart Paged)
++    int pageLayoutMode;
+     // Apply the source repository updates as soon as they are found (on open, as the original app)
+     bool autoUpdateSources;
+ 
+diff --git a/src/utils.h b/src/utils.h
+index 8f7ba75..6acd6eb 100644
+--- a/src/utils.h
++++ b/src/utils.h
+@@ -52,7 +52,7 @@ qint64 getFreeSpace();
+ 
+ // The userstore is small (about 6 GB on a PW5) and the cache grows with every page that is read.
+ // Downloads stop below StorageMinFreeMb, and below StorageWarnFreeMb the user is told to free space.
+-constexpr qint64 StorageMinFreeMb = 40;
++constexpr qint64 StorageMinFreeMb = 100;
+ constexpr qint64 StorageWarnFreeMb = 150;
+ // Page images are the only part of the cache that grows without bound: a 1236x1648 gray JPEG at
+ // quality 85 is about 0.3-0.5 MB, so a 20 page chapter is 6-10 MB and a long series would take the
+diff --git a/src/widgets/downloadstatusdialog.cpp b/src/widgets/downloadstatusdialog.cpp
+index 49f51bc..d151430 100644
+--- a/src/widgets/downloadstatusdialog.cpp
++++ b/src/widgets/downloadstatusdialog.cpp
+@@ -16,11 +16,32 @@ DownloadStatusDialog::DownloadStatusDialog(QWidget *parent)
+ 
+ void DownloadStatusDialog::adjustUI()
+ {
+-    ui->labelTitle->setStyleSheet("font-size: 13pt");
+-    ui->pushButtonCancel->setFixedHeight(SIZES.buttonSize);
+-    ui->pushButtonOk->setFixedHeight(SIZES.buttonSize);
+-    ui->pushButtonRetry->setFixedHeight(SIZES.buttonSize);
+-    this->setMinimumSize(SIZES.downloadStatusDialogWidth, SIZES.downloadStatusDialogHeight);
++    ui->labelTitle->setStyleSheet(QStringLiteral("font-size: 11pt; font-weight: bold;"));
++    ui->pushButtonCancel->setProperty("type", "pager");
++    ui->pushButtonOk->setProperty("type", "primary");
++    ui->pushButtonRetry->setProperty("type", "primary");
++    ui->pushButtonCancel->setFixedHeight(SIZES.buttonSize + 4);
++    ui->pushButtonOk->setFixedHeight(SIZES.buttonSize + 4);
++    ui->pushButtonRetry->setFixedHeight(SIZES.buttonSize + 4);
++
++    // Ensure labels wrap cleanly and never clip vertically on 300 DPI E-Ink
++    for (QLabel *lbl : {ui->label, ui->labelStep, ui->label_2, ui->label_3, ui->labelMangaTitle,
++                        ui->labelStatus, ui->labelDownloadErrors, ui->labelFreeMemory})
++    {
++        lbl->setWordWrap(true);
++        lbl->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Minimum);
++        lbl->setMinimumHeight(24);
++    }
++    ui->label->setText(QStringLiteral("Manga:"));
++    ui->label_2->setText(QStringLiteral("Errors:"));
++    ui->label_3->setText(QStringLiteral("Free space:"));
++    ui->formLayout->setVerticalSpacing(10);
++    ui->formLayout->setHorizontalSpacing(12);
++    ui->formLayout->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
++    ui->verticalLayout->setSpacing(12);
++    ui->verticalLayout->setContentsMargins(16, 16, 16, 16);
++    ui->verticalSpacer->changeSize(0, 6, QSizePolicy::Minimum, QSizePolicy::Fixed);
++    ui->verticalSpacer_2->changeSize(0, 8, QSizePolicy::Minimum, QSizePolicy::Fixed);
+ }
+ 
+ DownloadStatusDialog::~DownloadStatusDialog()
+@@ -31,8 +52,8 @@ DownloadStatusDialog::~DownloadStatusDialog()
+ void DownloadStatusDialog::downloadStart(const QString &mangaTitle)
+ {
+     ui->labelMangaTitle->setText(mangaTitle);
+-    ui->labelStep->setText("");
+-    ui->labelStatus->setText("");
++    ui->labelStep->setText(QStringLiteral("Step 1:"));
++    ui->labelStatus->setText(QStringLiteral("Starting…"));
+     ui->progressBar->setValue(0);
+     pagelistDownloadErrors = 0;
+     pageDownloadErrors = 0;
+@@ -44,6 +65,16 @@ void DownloadStatusDialog::downloadStart(const QString &mangaTitle)
+     ui->pushButtonCancel->show();
+     ui->pushButtonRetry->hide();
+     ui->pushButtonOk->hide();
++
++    if (parentWidget())
++    {
++        const int targetW = qMax(320, parentWidget()->width() * 88 / 100);
++        setMinimumWidth(targetW);
++        setMaximumWidth(targetW);
++        adjustSize();
++        const QRect pg = parentWidget()->geometry();
++        move(pg.x() + (pg.width() - width()) / 2, pg.y() + (pg.height() - height()) / 2);
++    }
+ }
+ 
+ void DownloadStatusDialog::updateErrors()
+@@ -121,14 +152,14 @@ void DownloadStatusDialog::checkFreeMem()
+ {
+     auto freemem = getFreeSpace();
+     ui->labelFreeMemory->setText(QString::number(freemem) + " MB");
+-    if (freemem < 200 && !cancelled)
++    if (freemem < StorageMinFreeMb && !cancelled)
+     {
+         // the downloads that already run still report their progress and the completion
+         cancelled = true;
+         emit abortDownloads();
+ 
+         ui->labelStep->setText("Error:");
+-        ui->labelStatus->setText("Storage memory low.");
++        ui->labelStatus->setText(QStringLiteral("Low storage (< %1 MB free).").arg(StorageMinFreeMb));
+         ui->pushButtonCancel->hide();
+         ui->pushButtonOk->show();
+     }
+diff --git a/src/widgets/mainwidget.cpp b/src/widgets/mainwidget.cpp
+index ed45fc1..8994a30 100644
+--- a/src/widgets/mainwidget.cpp
++++ b/src/widgets/mainwidget.cpp
+@@ -1,5 +1,12 @@
+ #include "mainwidget.h"
+ 
++#include <QBoxLayout>
++#include <QCheckBox>
++#include <QDialog>
++#include <QLabel>
++#include <QMouseEvent>
++#include <QPushButton>
++#include <QSlider>
+ #include <QStyle>
+ 
+ #include "utils.h"
+@@ -341,6 +348,20 @@ void MainWidget::adjustUI()
+     ui->toolButtonMenu->setIconSize(QSize(SIZES.menuIconSize, SIZES.menuIconSize));
+     ui->toolButtonWifiIcon->setIconSize(QSize(SIZES.wifiIconSize, SIZES.wifiIconSize));
+ 
++    // Global Quick Display button (Brightness, Warmth, Contrast, Crisp Ink) in the header bar
++    if (auto *hdrLayout = qobject_cast<QBoxLayout *>(ui->frameHeader->layout()))
++    {
++        const int wifiIdx = hdrLayout->indexOf(ui->toolButtonWifiIcon);
++        toolButtonDisplay = new QToolButton(ui->frameHeader);
++        toolButtonDisplay->setFocusPolicy(Qt::NoFocus);
++        toolButtonDisplay->setAutoRaise(true);
++        toolButtonDisplay->setIcon(QIcon(QStringLiteral(":/images/icons/lighter.png")));
++        toolButtonDisplay->setFixedSize(QSize(SIZES.menuIconSize, SIZES.menuIconSize));
++        toolButtonDisplay->setIconSize(QSize(SIZES.wifiIconSize, SIZES.wifiIconSize));
++        hdrLayout->insertWidget(wifiIdx >= 0 ? wifiIdx : hdrLayout->count(), toolButtonDisplay);
++        connect(toolButtonDisplay, &QToolButton::clicked, this, &MainWidget::openDisplayDialog);
++    }
++
+     ui->labelTitle->setStyleSheet("font-size: 10.5pt; font-weight: bold;");
+ 
+     updateNavBarState(HomeTab);
+@@ -418,13 +439,14 @@ void MainWidget::showEvent(QShowEvent *event)
+     QWidget::showEvent(event);
+     updateDitheringMode();
+ 
+-    // Say it once per start instead of letting the cache fill the userstore: downloads stop at
+-    // StorageMinFreeMb, so this is the moment to clear something (Menu -> Storage).
+-    // Page images are the part that grows without bound: drop the ones of the mangas read least
+-    // recently once they take more than the cap (a page is downloaded again when it is needed).
+-    const qint64 freedMb = evictOldImages(CacheImagesLimitMb);
+-    if (freedMb > 0)
+-        qDebug() << "Storage: freed" << freedMb << "MB of page images (cap" << CacheImagesLimitMb << "MB)";
++    // Only evict old cached page images when the device itself is actually low on free storage,
++    // so intentional offline chapter downloads are never wiped while plenty of space remains.
++    if (getFreeSpace() < StorageWarnFreeMb)
++    {
++        const qint64 freedMb = evictOldImages(CacheImagesLimitMb);
++        if (freedMb > 0)
++            qDebug() << "Storage: freed" << freedMb << "MB of page images (low free space)";
++    }
+ 
+     if (getFreeSpace() < StorageWarnFreeMb)
+         showErrorMessage(QStringLiteral("Storage: %1 MB free. Downloads stop below %2 MB - free up space in "
+@@ -589,10 +611,170 @@ void MainWidget::updateDitheringMode()
+     Device::get().setDithering(core->settings.ditheringMode != NoDithering);
+ }
+ 
++void MainWidget::openDisplayDialog()
++{
++    const auto fl = Device::get().frontlight();
++
++    QDialog dlg(this);
++    dlg.setWindowFlags(Qt::Popup);
++    const int dlgW = qMax(340, width() * 88 / 100);
++    dlg.setFixedWidth(dlgW);
++
++    auto *vbox = new QVBoxLayout(&dlg);
++    vbox->setContentsMargins(18, 16, 18, 16);
++    vbox->setSpacing(12);
++
++    auto *title = new QLabel(QStringLiteral("Display & Light"), &dlg);
++    title->setStyleSheet(QStringLiteral("font-size: 11pt; font-weight: bold; border-bottom: 2px solid black; padding-bottom: 4px;"));
++    vbox->addWidget(title);
++
++    // Helper for direct tap-and-drag seek on sliders
++    class QuickSliderFilter : public QObject
++    {
++    public:
++        explicit QuickSliderFilter(QObject *p) : QObject(p) {}
++        bool eventFilter(QObject *obj, QEvent *ev) override
++        {
++            auto *s = qobject_cast<QSlider *>(obj);
++            if (!s)
++                return false;
++            if (ev->type() == QEvent::MouseButtonPress || ev->type() == QEvent::MouseMove)
++            {
++                auto *me = static_cast<QMouseEvent *>(ev);
++                if (ev->type() == QEvent::MouseMove && !(me->buttons() & Qt::LeftButton))
++                    return false;
++                const int w = qMax(1, s->width());
++                const int x = qBound(0, static_cast<int>(me->position().x()), w);
++                s->setValue(QStyle::sliderValueFromPosition(s->minimum(), s->maximum(), x, w, s->invertedAppearance()));
++                return true;
++            }
++            return false;
++        }
++    };
++    auto *tapFilter = new QuickSliderFilter(&dlg);
++
++    auto makeSliderRow = [&](const QString &name, int minV, int maxV, int curV, QLabel **valOut) -> QSlider *
++    {
++        auto *hdr = new QHBoxLayout();
++        auto *lbl = new QLabel(name, &dlg);
++        lbl->setStyleSheet(QStringLiteral("font-size: 9pt; font-weight: bold;"));
++        auto *val = new QLabel(QString::number(curV), &dlg);
++        val->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
++        val->setStyleSheet(QStringLiteral("font-size: 9pt;"));
++        hdr->addWidget(lbl);
++        hdr->addWidget(val);
++        vbox->addLayout(hdr);
++
++        auto *row = new QHBoxLayout();
++        auto *btnMinus = new QPushButton(QStringLiteral("−"), &dlg);
++        auto *btnPlus = new QPushButton(QStringLiteral("+"), &dlg);
++        btnMinus->setProperty("type", "pager");
++        btnPlus->setProperty("type", "pager");
++        btnMinus->setFocusPolicy(Qt::NoFocus);
++        btnPlus->setFocusPolicy(Qt::NoFocus);
++        btnMinus->setFixedSize(SIZES.buttonSize, SIZES.buttonSize);
++        btnPlus->setFixedSize(SIZES.buttonSize, SIZES.buttonSize);
++
++        auto *slider = new QSlider(Qt::Horizontal, &dlg);
++        slider->setFocusPolicy(Qt::NoFocus);
++        slider->setRange(minV, maxV);
++        slider->setValue(qBound(minV, curV, maxV));
++        slider->setFixedHeight(SIZES.frontlightSliderHandleHeight);
++        slider->installEventFilter(tapFilter);
++
++        connect(btnMinus, &QPushButton::clicked, slider, [slider]() { slider->setValue(slider->value() - 1); });
++        connect(btnPlus, &QPushButton::clicked, slider, [slider]() { slider->setValue(slider->value() + 1); });
++
++        row->addWidget(btnMinus);
++        row->addWidget(slider, 1);
++        row->addWidget(btnPlus);
++        vbox->addLayout(row);
++        if (valOut)
++            *valOut = val;
++        return slider;
++    };
++
++    QSlider *sliderLight = nullptr;
++    QSlider *sliderWarmth = nullptr;
++    if (fl.available)
++    {
++        QLabel *lightVal = nullptr;
++        const int curLight = qBound(fl.min, core->settings.lightValue, fl.max);
++        sliderLight = makeSliderRow(QStringLiteral("Brightness"), fl.min, fl.max, curLight, &lightVal);
++        lightVal->setText(QStringLiteral("%1 / %2").arg(curLight).arg(fl.max));
++
++        QLabel *warmVal = nullptr;
++        const bool hasWarm = fl.naturalMax > fl.naturalMin;
++        const int curWarm = hasWarm ? qBound(fl.naturalMin, core->settings.comflightValue, fl.naturalMax) : 0;
++        if (hasWarm)
++        {
++            sliderWarmth = makeSliderRow(QStringLiteral("Warmth"), fl.naturalMin, fl.naturalMax, curWarm, &warmVal);
++            warmVal->setText(QStringLiteral("%1 / %2").arg(curWarm).arg(fl.naturalMax));
++        }
++
++        auto applyFl = [this, sliderLight, sliderWarmth, lightVal, warmVal, fl]()
++        {
++            const int l = sliderLight ? sliderLight->value() : core->settings.lightValue;
++            const int w = sliderWarmth ? sliderWarmth->value() : core->settings.comflightValue;
++            if (lightVal)
++                lightVal->setText(QStringLiteral("%1 / %2").arg(l).arg(fl.max));
++            if (warmVal)
++                warmVal->setText(QStringLiteral("%1 / %2").arg(w).arg(fl.naturalMax));
++            setFrontLight(l, w);
++            ui->mangaReaderWidget->setFrontLightPanelState(l, w);
++        };
++        connect(sliderLight, &QSlider::valueChanged, &dlg, applyFl);
++        if (sliderWarmth)
++            connect(sliderWarmth, &QSlider::valueChanged, &dlg, applyFl);
++    }
++
++    QLabel *gammaVal = nullptr;
++    auto *sliderGamma =
++        makeSliderRow(QStringLiteral("Contrast / Gamma"), -10, 10, qBound(-10, core->settings.pageGamma, 10), &gammaVal);
++    auto updateGammaLabel = [gammaVal](int v)
++    {
++        gammaVal->setText(v == 0 ? QStringLiteral("Neutral")
++                                 : QStringLiteral("%1%2").arg(v > 0 ? "+" : "").arg(v));
++    };
++    updateGammaLabel(sliderGamma->value());
++    connect(sliderGamma, &QSlider::valueChanged, &dlg,
++            [this, updateGammaLabel](int v)
++            {
++                updateGammaLabel(v);
++                core->settings.pageGamma = v;
++                core->settings.scheduleSerialize();
++                ui->mangaReaderWidget->applyReaderOptions();
++            });
++
++    auto *cbContrast = new QCheckBox(QStringLiteral("Crisp Ink (Auto-Contrast)"), &dlg);
++    cbContrast->setFocusPolicy(Qt::NoFocus);
++    cbContrast->setChecked(core->settings.autoContrast);
++    connect(cbContrast, &QCheckBox::toggled, &dlg,
++            [this](bool checked)
++            {
++                core->settings.autoContrast = checked;
++                core->settings.scheduleSerialize();
++                ui->mangaReaderWidget->applyReaderOptions();
++            });
++    vbox->addWidget(cbContrast);
++
++    auto *btnDone = new QPushButton(QStringLiteral("Done"), &dlg);
++    btnDone->setProperty("type", "primary");
++    btnDone->setFocusPolicy(Qt::NoFocus);
++    btnDone->setFixedHeight(SIZES.buttonSize + 4);
++    connect(btnDone, &QPushButton::clicked, &dlg, &QDialog::accept);
++    vbox->addWidget(btnDone);
++
++    dlg.adjustSize();
++    dlg.move(x() + (width() - dlg.width()) / 2, y() + (height() - dlg.height()) / 2);
++    dlg.exec();
++}
++
+ void MainWidget::applyWifiSaver(bool enteringReader)
+ {
+     if (!enteringReader)
+     {
++        wifiPromptShownThisSession = false;
+         if (wifiDisabledBySaver)
+         {
+             wifiDisabledBySaver = false;
+@@ -601,33 +783,105 @@ void MainWidget::applyWifiSaver(bool enteringReader)
+         return;
+     }
+ 
+-    if (!core->settings.wifiSaver)
++    const int mode = core->settings.wifiSaverMode;  // 0 = Off, 1 = Ask, 2 = Auto
++    if (mode <= 0 || wifiDisabledBySaver)
+         return;
+ 
+     auto manga = core->mangaController->currentManga;
+     if (!manga || manga->chapters.isEmpty())
+         return;
+ 
+-    const int ch = core->mangaController->currentIndex.chapter;
+-    if (ch < 0 || ch >= manga->chapters.size())
+-        return;
+-
+-    const auto &chapter = manga->chapters[ch];
+-    if (chapter.pages.isEmpty())
+-        return;
+-
+-    // Only turn Wi-Fi off when every page of the current chapter is already cached locally
+-    for (int p = 0; p < chapter.pages.size(); p++)
++    const bool isLocal = (manga->sourceName == QLatin1String("Local"));
++    if (!isLocal)
+     {
+-        if (!QFile::exists(manga->pagePath(ch, p)))
++        const int ch = core->mangaController->currentIndex.chapter;
++        if (ch < 0 || ch >= manga->chapters.size())
++            return;
++
++        const auto &chapter = manga->chapters[ch];
++        if (chapter.pages.isEmpty())
+             return;
++
++        // Only offer offline Wi-Fi saving when every page of the current chapter is already cached
++        for (int p = 0; p < chapter.pages.size(); p++)
++        {
++            if (!QFile::exists(manga->pagePath(ch, p)))
++                return;
++        }
+     }
+ 
+-    if (!core->networkManager->isConnectingWifi())
++    if (core->networkManager->isConnectingWifi())
++        return;
++
++    if (mode == 2)
+     {
+         core->networkManager->disconnectWifi();
+         wifiDisabledBySaver = true;
++        return;
+     }
++
++    // mode == 1 (Ask): show a clean E-Ink prompt once per reader session
++    if (wifiPromptShownThisSession)
++        return;
++    wifiPromptShownThisSession = true;
++
++    QTimer::singleShot(200, this,
++                       [this]()
++                       {
++                           if (ui->stackedWidget->currentIndex() != MangaReaderTab || wifiDisabledBySaver)
++                               return;
++                           QDialog dlg(this);
++                           dlg.setWindowFlags(Qt::Popup);
++                           const int dlgW = qMax(320, width() * 82 / 100);
++                           dlg.setFixedWidth(dlgW);
++
++                           auto *vbox = new QVBoxLayout(&dlg);
++                           vbox->setContentsMargins(18, 18, 18, 18);
++                           vbox->setSpacing(12);
++
++                           auto *hdr = new QLabel(QStringLiteral("Offline Chapter Ready"), &dlg);
++                           hdr->setStyleSheet(QStringLiteral("font-size: 11pt; font-weight: bold;"));
++                           vbox->addWidget(hdr);
++
++                           auto *msg = new QLabel(
++                               QStringLiteral("This chapter is downloaded offline. Turn off Wi-Fi to save battery while reading?"),
++                               &dlg);
++                           msg->setWordWrap(true);
++                           vbox->addWidget(msg);
++
++                           auto *btnOff = new QPushButton(QStringLiteral("Turn Off Wi-Fi"), &dlg);
++                           auto *btnAuto = new QPushButton(QStringLiteral("Always Auto Turn Off"), &dlg);
++                           auto *btnKeep = new QPushButton(QStringLiteral("Keep Wi-Fi On"), &dlg);
++                           btnOff->setProperty("type", "primary");
++                           btnAuto->setProperty("type", "pager");
++                           btnKeep->setProperty("type", "pager");
++                           btnOff->setFixedHeight(SIZES.buttonSize + 4);
++                           btnAuto->setFixedHeight(SIZES.buttonSize + 4);
++                           btnKeep->setFixedHeight(SIZES.buttonSize + 4);
++                           vbox->addWidget(btnOff);
++                           vbox->addWidget(btnAuto);
++                           vbox->addWidget(btnKeep);
++
++                           connect(btnOff, &QPushButton::clicked, &dlg, [&]() { dlg.done(1); });
++                           connect(btnAuto, &QPushButton::clicked, &dlg, [&]() { dlg.done(2); });
++                           connect(btnKeep, &QPushButton::clicked, &dlg, [&]() { dlg.done(0); });
++
++                           dlg.adjustSize();
++                           dlg.move(x() + (width() - dlg.width()) / 2, y() + (height() - dlg.height()) / 2);
++
++                           const int choice = dlg.exec();
++                           if (choice == 1 || choice == 2)
++                           {
++                               if (choice == 2)
++                               {
++                                   core->settings.wifiSaverMode = 2;
++                                   core->settings.wifiSaver = true;
++                                   core->settings.scheduleSerialize();
++                               }
++                               core->networkManager->disconnectWifi();
++                               wifiDisabledBySaver = true;
++                           }
++                       });
+ }
+ 
+ void MainWidget::setupFrontLight()
+diff --git a/src/widgets/mainwidget.h b/src/widgets/mainwidget.h
+index 7858f7c..44dc9d3 100644
+--- a/src/widgets/mainwidget.h
++++ b/src/widgets/mainwidget.h
+@@ -85,6 +85,7 @@ private:
+ 
+     void updateDitheringMode();
+     void applyWifiSaver(bool enteringReader);
++    void openDisplayDialog();
+ 
+     void timerTick();
+     void onSuspend();
+@@ -104,6 +105,8 @@ private:
+ 
+     WidgetTab lastTab;
+     bool wifiDisabledBySaver = false;
++    bool wifiPromptShownThisSession = false;
++    QToolButton *toolButtonDisplay = nullptr;
+ 
+     VirtualKeyboard *virtualKeyboard;
+     ErrorMessageWidget *errorMessageWidget;
+diff --git a/src/widgets/mangainfowidget.cpp b/src/widgets/mangainfowidget.cpp
+index 382ee73..f33a1c6 100644
+--- a/src/widgets/mangainfowidget.cpp
++++ b/src/widgets/mangainfowidget.cpp
+@@ -1,7 +1,14 @@
+ #include "mangainfowidget.h"
+ 
++#include <QBoxLayout>
++#include <QCheckBox>
++#include <QDialog>
+ #include <QDir>
++#include <QFileInfo>
+ #include <QHash>
++#include <QLabel>
++#include <QListWidget>
++#include <QPushButton>
+ #include <QResizeEvent>
+ #include <QScrollBar>
+ #include <QStandardItem>
+@@ -57,6 +64,20 @@ void MangaInfoWidget::adjustUI()
+     ui->toolButtonDownload->setIconSize(
+         QSize(SIZES.buttonSizeToggleFavorite * 0.8, SIZES.buttonSizeToggleFavorite * 0.8));
+ 
++    // Per-manga "Clear DL" button next to the download icon (shown when chapters are downloaded)
++    if (auto *hdrLayout = qobject_cast<QBoxLayout *>(ui->toolButtonDownload->parentWidget()->layout()))
++    {
++        const int dlIdx = hdrLayout->indexOf(ui->toolButtonDownload);
++        pushButtonClearDownloads = new QPushButton(QStringLiteral("Clear DL"), ui->toolButtonDownload->parentWidget());
++        pushButtonClearDownloads->setFocusPolicy(Qt::NoFocus);
++        pushButtonClearDownloads->setProperty("type", "pager");
++        pushButtonClearDownloads->setFixedHeight(SIZES.buttonSize);
++        pushButtonClearDownloads->hide();
++        hdrLayout->insertWidget(dlIdx >= 0 ? dlIdx : hdrLayout->count(), pushButtonClearDownloads);
++        connect(pushButtonClearDownloads, &QPushButton::clicked, this,
++                &MangaInfoWidget::openClearDownloadsDialog);
++    }
++
+     ui->labelMangaInfoCover->setScaledContents(false);
+     ui->labelMangaInfoCover->setAlignment(Qt::AlignCenter);
+     ui->labelMangaInfoCover->setFixedSize(175, 250);
+@@ -118,6 +139,7 @@ void MangaInfoWidget::setManga(QSharedPointer<MangaInfo> manga)
+ 
+     updateInfos();
+     updateCover();
++    updateClearDownloadsButton();
+ }
+ 
+ void MangaInfoWidget::updateManga(bool)
+@@ -315,3 +337,179 @@ void MangaInfoWidget::on_toolButtonDownload_clicked()
+     if (!currentmanga.isNull())
+         emit downloadMangaClicked();
+ }
++
++void MangaInfoWidget::updateClearDownloadsButton()
++{
++    if (!pushButtonClearDownloads)
++        return;
++    if (!currentmanga)
++    {
++        pushButtonClearDownloads->hide();
++        return;
++    }
++    const QDir imgDir(CONF.mangaimagesdir(currentmanga->sourceName, currentmanga->url));
++    const bool hasDownloads = imgDir.exists() && !imgDir.entryList(QDir::Files | QDir::NoDotAndDotDot).isEmpty();
++    pushButtonClearDownloads->setVisible(hasDownloads);
++}
++
++void MangaInfoWidget::openClearDownloadsDialog()
++{
++    if (!currentmanga)
++        return;
++
++    const QString imagesPath = CONF.mangaimagesdir(currentmanga->sourceName, currentmanga->url);
++    const QDir imgDir(imagesPath);
++
++    // Group downloaded page files by chapter prefix (<hash>_<page>.jpg)
++    struct DlChapter
++    {
++        int index;
++        QString title;
++        QString prefix;
++        int fileCount = 0;
++        qint64 bytes = 0;
++    };
++
++    QHash<QString, QPair<int, qint64>> prefixStats;
++    for (const QFileInfo &fi : imgDir.entryInfoList(QDir::Files | QDir::NoDotAndDotDot))
++    {
++        const QString prefix = fi.fileName().section(QLatin1Char('_'), 0, 0);
++        auto &entry = prefixStats[prefix];
++        entry.first++;
++        entry.second += fi.size();
++    }
++
++    QList<DlChapter> chapters;
++    for (int i = currentmanga->chapters.size() - 1; i >= 0; i--)
++    {
++        const auto &ch = currentmanga->chapters[i];
++        const QString prefix = CONF.pagefilename(ch.chapterUrl, 0).section(QLatin1Char('_'), 0, 0);
++        auto it = prefixStats.constFind(prefix);
++        if (it != prefixStats.constEnd())
++            chapters.append({i, ch.chapterTitle, prefix, it->first, it->second});
++    }
++
++    ReadingProgress progress(currentmanga->sourceName, currentmanga->url);
++    progress.locate(currentmanga->chapters);
++
++    QDialog dlg(this);
++    dlg.setWindowFlags(Qt::Popup);
++    dlg.setWindowTitle(QStringLiteral("Manage Downloads"));
++    const QRect parentGeo = window()->geometry();
++    dlg.resize(parentGeo.width() * 90 / 100, parentGeo.height() * 78 / 100);
++    dlg.move(parentGeo.x() + (parentGeo.width() - dlg.width()) / 2,
++             parentGeo.y() + (parentGeo.height() - dlg.height()) / 2);
++
++    auto *vbox = new QVBoxLayout(&dlg);
++    vbox->setContentsMargins(16, 16, 16, 16);
++    vbox->setSpacing(10);
++
++    auto *titleLbl = new QLabel(QStringLiteral("Downloaded Chapters — %1").arg(currentmanga->title), &dlg);
++    titleLbl->setWordWrap(true);
++    titleLbl->setStyleSheet(QStringLiteral("font-size: 10.5pt; font-weight: bold;"));
++    vbox->addWidget(titleLbl);
++
++    auto *listWidget = new QListWidget(&dlg);
++    activateScroller(listWidget);
++    for (const auto &ch : chapters)
++    {
++        const double mb = ch.bytes / (1024.0 * 1024.0);
++        const bool isRead = ch.index < progress.index.chapter;
++        auto *item = new QListWidgetItem(
++            QStringLiteral("%1%2 (%3p · %4 MB)")
++                .arg(isRead ? QStringLiteral("[Read] ") : QString())
++                .arg(ch.title)
++                .arg(ch.fileCount)
++                .arg(mb, 0, 'f', 1),
++            listWidget);
++        item->setFlags(item->flags() | Qt::ItemIsUserCheckable);
++        item->setCheckState(Qt::Unchecked);
++        item->setData(Qt::UserRole, ch.prefix);
++        item->setData(Qt::UserRole + 1, isRead);
++    }
++    if (chapters.isEmpty())
++    {
++        auto *empty = new QListWidgetItem(QStringLiteral("No downloaded chapters found."), listWidget);
++        empty->setFlags(Qt::NoItemFlags);
++    }
++    vbox->addWidget(listWidget, 1);
++
++    auto deletePrefixes = [&](const QSet<QString> &prefixes)
++    {
++        if (prefixes.isEmpty())
++            return;
++        for (const QFileInfo &fi : imgDir.entryInfoList(QDir::Files | QDir::NoDotAndDotDot))
++        {
++            if (prefixes.contains(fi.fileName().section(QLatin1Char('_'), 0, 0)))
++                QFile::remove(fi.absoluteFilePath());
++        }
++    };
++
++    auto *btnRow1 = new QHBoxLayout();
++    auto *btnClearRead = new QPushButton(QStringLiteral("Clear Read"), &dlg);
++    auto *btnDeleteSel = new QPushButton(QStringLiteral("Delete Checked"), &dlg);
++    btnClearRead->setProperty("type", "pager");
++    btnDeleteSel->setProperty("type", "pager");
++    btnClearRead->setFixedHeight(SIZES.buttonSize + 4);
++    btnDeleteSel->setFixedHeight(SIZES.buttonSize + 4);
++    btnRow1->addWidget(btnClearRead);
++    btnRow1->addWidget(btnDeleteSel);
++    vbox->addLayout(btnRow1);
++
++    auto *btnRow2 = new QHBoxLayout();
++    auto *btnClearAll = new QPushButton(QStringLiteral("Clear All"), &dlg);
++    auto *btnClose = new QPushButton(QStringLiteral("Done"), &dlg);
++    btnClearAll->setProperty("type", "pager");
++    btnClose->setProperty("type", "primary");
++    btnClearAll->setFixedHeight(SIZES.buttonSize + 4);
++    btnClose->setFixedHeight(SIZES.buttonSize + 4);
++    btnRow2->addWidget(btnClearAll);
++    btnRow2->addWidget(btnClose);
++    vbox->addLayout(btnRow2);
++
++    connect(btnClearRead, &QPushButton::clicked, &dlg,
++            [&]()
++            {
++                QSet<QString> toDelete;
++                for (int i = listWidget->count() - 1; i >= 0; i--)
++                {
++                    auto *it = listWidget->item(i);
++                    if (it->data(Qt::UserRole + 1).toBool())
++                    {
++                        toDelete.insert(it->data(Qt::UserRole).toString());
++                        delete listWidget->takeItem(i);
++                    }
++                }
++                deletePrefixes(toDelete);
++            });
++
++    connect(btnDeleteSel, &QPushButton::clicked, &dlg,
++            [&]()
++            {
++                QSet<QString> toDelete;
++                for (int i = listWidget->count() - 1; i >= 0; i--)
++                {
++                    auto *it = listWidget->item(i);
++                    if (it->checkState() == Qt::Checked)
++                    {
++                        toDelete.insert(it->data(Qt::UserRole).toString());
++                        delete listWidget->takeItem(i);
++                    }
++                }
++                deletePrefixes(toDelete);
++            });
++
++    connect(btnClearAll, &QPushButton::clicked, &dlg,
++            [&]()
++            {
++                QDir(imagesPath).removeRecursively();
++                listWidget->clear();
++                dlg.accept();
++            });
++
++    connect(btnClose, &QPushButton::clicked, &dlg, &QDialog::accept);
++
++    dlg.exec();
++    updateInfos();
++    updateClearDownloadsButton();
++}
+diff --git a/src/widgets/mangainfowidget.h b/src/widgets/mangainfowidget.h
+index 4dcd331..5821398 100644
+--- a/src/widgets/mangainfowidget.h
++++ b/src/widgets/mangainfowidget.h
+@@ -8,6 +8,8 @@
+ #include "sizes.h"
+ #include "utils.h"
+ 
++class QPushButton;
++
+ namespace Ui
+ {
+ class MangaInfoWidget;
+@@ -55,8 +57,11 @@ private:
+ 
+     QSharedPointer<MangaInfo> currentmanga;
+     bool summaryExpanded = false;
++    QPushButton *pushButtonClearDownloads = nullptr;
+ 
+     void adjustUI();
++    void openClearDownloadsDialog();
++    void updateClearDownloadsButton();
+ 
+     void updateInfos();
+     void updateSummaryState();
+diff --git a/src/widgets/mangareaderwidget.cpp b/src/widgets/mangareaderwidget.cpp
+index e602bf7..8b623a9 100644
+--- a/src/widgets/mangareaderwidget.cpp
++++ b/src/widgets/mangareaderwidget.cpp
+@@ -1,6 +1,10 @@
+ #include "mangareaderwidget.h"
+ 
++#include <QBoxLayout>
++#include <QCheckBox>
++#include <QDialog>
+ #include <QMouseEvent>
++#include <QPushButton>
+ #include <QSignalBlocker>
+ #include <QStyle>
+ #include <QtConcurrent>
+@@ -68,14 +72,14 @@ MangaReaderWidget::MangaReaderWidget(QWidget *parent)
+     footerLabel->setStyleSheet(QStringLiteral("background: white; color: black; font-size: 7pt; padding: 0px 6px;"));
+     footerLabel->hide();
+ 
+-    // 1-tap Guided View (panel-by-panel zoom) toggle right in the reader bottom HUD
++    // Quick Reading Preferences button right in the reader bottom HUD
+     panelModeButton = new QPushButton(ui->frameButtons);
+     panelModeButton->setFocusPolicy(Qt::NoFocus);
+     panelModeButton->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
+     panelModeButton->setProperty("type", "pager");
+     panelModeButton->setFixedHeight(SIZES.buttonSize + 2);
+     ui->horizontalLayout->insertWidget(2, panelModeButton);
+-    connect(panelModeButton, &QPushButton::clicked, this, &MangaReaderWidget::cyclePanelMode);
++    connect(panelModeButton, &QPushButton::clicked, this, &MangaReaderWidget::openReaderPrefsDialog);
+     updatePanelButton();
+ 
+     setAttribute(Qt::WA_AcceptTouchEvents, true);
+@@ -497,10 +501,32 @@ void MangaReaderWidget::computePageRegions(const QSharedPointer<QImage> &img)
+         return;
+     }
+ 
++    const bool rtl = settings->readingDirectionRtl;
++    const qreal dpr = devicePixelRatioF();
++    const QSize viewportDev(qMax(100, qRound(width() * dpr)), qMax(100, qRound(height() * dpr)));
++
+     if (settings->panelMode)
+-        activeRegions = detectMangaPanels(*img, panelDirectionRtl);
++    {
++        activeRegions = detectMangaPanels(*img, rtl);
++    }
++    else if (settings->pageLayoutMode == 2)
++    {
++        // Webtoon (Smart Paged): gutter-aware vertical slicing for E-Ink
++        activeRegions = sliceVerticalStrip(*img, viewportDev, true);
++    }
++    else if (settings->pageLayoutMode == 1)
++    {
++        // Full Width (Paged): split wide spreads first if enabled, else step vertically by screenful
++        if (settings->autoSplitSpreads && img->width() > static_cast<int>(img->height() * 1.2))
++            activeRegions = splitDoublePageSpread(*img, rtl);
++        else
++            activeRegions = sliceVerticalStrip(*img, viewportDev, false);
++    }
+     else if (settings->autoSplitSpreads)
+-        activeRegions = splitDoublePageSpread(*img, panelDirectionRtl);
++    {
++        // Fit Screen: still split wide double-page spreads in reading order
++        activeRegions = splitDoublePageSpread(*img, rtl);
++    }
+ 
+     if (activeRegions.size() >= 2)
+     {
+@@ -528,36 +554,179 @@ void MangaReaderWidget::updatePanelButton()
+ {
+     if (!panelModeButton)
+         return;
+-    const bool on = settings && settings->panelMode;
+-    if (!on)
+-        panelModeButton->setText(QStringLiteral("Panels: Off"));
++    if (!settings)
++    {
++        panelModeButton->setText(QStringLiteral("Read"));
++        return;
++    }
++    if (settings->panelMode)
++        panelModeButton->setText(settings->readingDirectionRtl ? QStringLiteral("Panel·RTL")
++                                                               : QStringLiteral("Panel·LTR"));
++    else if (settings->pageLayoutMode == 2)
++        panelModeButton->setText(QStringLiteral("Webtoon"));
++    else if (settings->pageLayoutMode == 1)
++        panelModeButton->setText(QStringLiteral("Full W"));
+     else
+-        panelModeButton->setText(panelDirectionRtl ? QStringLiteral("Panels: RTL") : QStringLiteral("Panels: LTR"));
++        panelModeButton->setText(settings->readingDirectionRtl ? QStringLiteral("Read·RTL")
++                                                               : QStringLiteral("Read·LTR"));
+ }
+ 
+-void MangaReaderWidget::cyclePanelMode()
++void MangaReaderWidget::openReaderPrefsDialog()
+ {
+     if (!settings)
+         return;
+-    if (!settings->panelMode)
++
++    QDialog dlg(this);
++    dlg.setWindowFlags(Qt::Popup);
++    const int dlgW = qMax(340, width() * 88 / 100);
++    dlg.setFixedWidth(dlgW);
++
++    auto *vbox = new QVBoxLayout(&dlg);
++    vbox->setContentsMargins(16, 16, 16, 16);
++    vbox->setSpacing(10);
++
++    auto *title = new QLabel(QStringLiteral("Reading Preferences"), &dlg);
++    title->setStyleSheet(QStringLiteral("font-size: 11pt; font-weight: bold; border-bottom: 2px solid black; padding-bottom: 4px;"));
++    vbox->addWidget(title);
++
++    auto stylePill = [](QPushButton *btn, bool active)
+     {
+-        settings->panelMode = true;
+-        panelDirectionRtl = true;
+-    }
+-    else if (panelDirectionRtl)
++        btn->setProperty("type", active ? "primary" : "pager");
++        btn->style()->unpolish(btn);
++        btn->style()->polish(btn);
++    };
++
++    // 1. Reading Direction: RTL (Manga) / LTR (Comic)
++    auto *dirLbl = new QLabel(QStringLiteral("Reading Direction"), &dlg);
++    dirLbl->setStyleSheet(QStringLiteral("font-size: 8.5pt; font-weight: bold;"));
++    vbox->addWidget(dirLbl);
++
++    auto *dirRow = new QHBoxLayout();
++    auto *btnRtl = new QPushButton(QStringLiteral("RTL (Manga)"), &dlg);
++    auto *btnLtr = new QPushButton(QStringLiteral("LTR (Comic)"), &dlg);
++    btnRtl->setFocusPolicy(Qt::NoFocus);
++    btnLtr->setFocusPolicy(Qt::NoFocus);
++    btnRtl->setFixedHeight(SIZES.buttonSize + 2);
++    btnLtr->setFixedHeight(SIZES.buttonSize + 2);
++    dirRow->addWidget(btnRtl);
++    dirRow->addWidget(btnLtr);
++    vbox->addLayout(dirRow);
++
++    // 2. E-Ink Page Layout: Fit Screen / Full Width / Webtoon Paged
++    auto *layLbl = new QLabel(QStringLiteral("Page Layout (E-Ink Paged)"), &dlg);
++    layLbl->setStyleSheet(QStringLiteral("font-size: 8.5pt; font-weight: bold;"));
++    vbox->addWidget(layLbl);
++
++    auto *layRow = new QHBoxLayout();
++    auto *btnFit = new QPushButton(QStringLiteral("Fit Screen"), &dlg);
++    auto *btnFull = new QPushButton(QStringLiteral("Full Width"), &dlg);
++    auto *btnWeb = new QPushButton(QStringLiteral("Webtoon"), &dlg);
++    for (auto *b : {btnFit, btnFull, btnWeb})
+     {
+-        panelDirectionRtl = false;
++        b->setFocusPolicy(Qt::NoFocus);
++        b->setFixedHeight(SIZES.buttonSize + 2);
++        layRow->addWidget(b);
+     }
+-    else
++    vbox->addLayout(layRow);
++
++    // 3. Toggles: Guided View (Panels), Auto-Split Spreads, Crisp Ink
++    auto *cbPanels = new QCheckBox(QStringLiteral("Guided View (per-panel zoom)"), &dlg);
++    auto *cbSpreads = new QCheckBox(QStringLiteral("Auto-split wide double-page spreads"), &dlg);
++    auto *cbContrast = new QCheckBox(QStringLiteral("Crisp Ink (Auto-Contrast)"), &dlg);
++    for (auto *cb : {cbPanels, cbSpreads, cbContrast})
+     {
+-        settings->panelMode = false;
+-        panelDirectionRtl = true;
++        cb->setFocusPolicy(Qt::NoFocus);
++        vbox->addWidget(cb);
+     }
+-    settings->scheduleSerialize();
+-    updatePanelButton();
+-    lastTurnDirection = Forward;
+-    if (currentDisplayedImage)
+-        computePageRegions(currentDisplayedImage);
++    cbPanels->setChecked(settings->panelMode);
++    cbSpreads->setChecked(settings->autoSplitSpreads);
++    cbContrast->setChecked(settings->autoContrast);
++
++    auto refreshPills = [&]()
++    {
++        stylePill(btnRtl, settings->readingDirectionRtl);
++        stylePill(btnLtr, !settings->readingDirectionRtl);
++        stylePill(btnFit, settings->pageLayoutMode == 0);
++        stylePill(btnFull, settings->pageLayoutMode == 1);
++        stylePill(btnWeb, settings->pageLayoutMode == 2);
++    };
++    refreshPills();
++
++    auto applyNow = [this]()
++    {
++        settings->scheduleSerialize();
++        lastTurnDirection = Forward;
++        applyReaderOptions();
++    };
++
++    connect(btnRtl, &QPushButton::clicked, &dlg,
++            [&]()
++            {
++                settings->readingDirectionRtl = true;
++                settings->tabAdvance = Left;
++                settings->swipeAdvance = Right;
++                refreshPills();
++                applyNow();
++            });
++    connect(btnLtr, &QPushButton::clicked, &dlg,
++            [&]()
++            {
++                settings->readingDirectionRtl = false;
++                settings->tabAdvance = Right;
++                settings->swipeAdvance = Left;
++                refreshPills();
++                applyNow();
++            });
++    connect(btnFit, &QPushButton::clicked, &dlg,
++            [&]()
++            {
++                settings->pageLayoutMode = 0;
++                refreshPills();
++                applyNow();
++            });
++    connect(btnFull, &QPushButton::clicked, &dlg,
++            [&]()
++            {
++                settings->pageLayoutMode = 1;
++                refreshPills();
++                applyNow();
++            });
++    connect(btnWeb, &QPushButton::clicked, &dlg,
++            [&]()
++            {
++                settings->pageLayoutMode = 2;
++                refreshPills();
++                applyNow();
++            });
++    connect(cbPanels, &QCheckBox::toggled, &dlg,
++            [&](bool on)
++            {
++                settings->panelMode = on;
++                applyNow();
++            });
++    connect(cbSpreads, &QCheckBox::toggled, &dlg,
++            [&](bool on)
++            {
++                settings->autoSplitSpreads = on;
++                applyNow();
++            });
++    connect(cbContrast, &QCheckBox::toggled, &dlg,
++            [&](bool on)
++            {
++                settings->autoContrast = on;
++                applyNow();
++            });
++
++    auto *btnDone = new QPushButton(QStringLiteral("Done"), &dlg);
++    btnDone->setProperty("type", "primary");
++    btnDone->setFocusPolicy(Qt::NoFocus);
++    btnDone->setFixedHeight(SIZES.buttonSize + 4);
++    connect(btnDone, &QPushButton::clicked, &dlg, &QDialog::accept);
++    vbox->addWidget(btnDone);
++
++    dlg.adjustSize();
++    dlg.move(x() + (width() - dlg.width()) / 2, y() + (height() - dlg.height()) / 2);
++    dlg.exec();
+     showMenuBar(false);
+ }
+ 
+diff --git a/src/widgets/mangareaderwidget.h b/src/widgets/mangareaderwidget.h
+index 8f1cbe1..732f307 100644
+--- a/src/widgets/mangareaderwidget.h
++++ b/src/widgets/mangareaderwidget.h
+@@ -105,18 +105,17 @@ private:
+     QString footerText;
+     void updateFooter();
+ 
+-    // Guided View (panel-by-panel zoom) & auto-split double-page spreads
++    // Guided View (panel-by-panel zoom), auto-split spreads, and E-Ink paged webtoon slicing
+     QPushButton *panelModeButton = nullptr;
+     QVector<QRect> activeRegions;
+     int regionIndex = -1;
+     PageTurnDirection lastTurnDirection = Forward;
+-    bool panelDirectionRtl = true;
+     QSharedPointer<QImage> currentDisplayedImage;
+     void handleAdvance(PageTurnDirection direction);
+     void computePageRegions(const QSharedPointer<QImage> &img);
+     void applyCurrentRegion();
+     void updatePanelButton();
+-    void cyclePanelMode();
++    void openReaderPrefsDialog();
+ 
+     void adjustUI();
+ 
+diff --git a/src/widgets/settingsdialog.cpp b/src/widgets/settingsdialog.cpp
+index c671b62..73596d8 100644
+--- a/src/widgets/settingsdialog.cpp
++++ b/src/widgets/settingsdialog.cpp
+@@ -4,6 +4,8 @@
+ 
+ #include <QBoxLayout>
+ #include <QCheckBox>
++#include <QComboBox>
++#include <QLabel>
+ #include <QScrollBar>
+ 
+ #include "sourcechecklist.h"
+@@ -37,7 +39,28 @@ SettingsDialog::SettingsDialog(Settings *settings, SourceRegistry *sources, QWid
+         checkBoxPanelMode = makeToggle(QStringLiteral("Panel-by-panel zoom (Guided View)"));
+         checkBoxAutoSplitSpreads = makeToggle(QStringLiteral("Auto-split wide double-page spreads"));
+         checkBoxAutoContrast = makeToggle(QStringLiteral("Auto-contrast (Crisp Ink)"));
+-        checkBoxWifiSaver = makeToggle(QStringLiteral("Wi-Fi saver (turn off Wi-Fi for offline chapters)"));
++
++        auto makeComboRow = [&](const QString &label, const QStringList &items)
++        {
++            auto *row = new QHBoxLayout();
++            auto *lbl = new QLabel(label, ui->checkBoxReaderFooter->parentWidget());
++            auto *cb = new QComboBox(ui->checkBoxReaderFooter->parentWidget());
++            cb->setFocusPolicy(Qt::NoFocus);
++            cb->addItems(items);
++            row->addWidget(lbl);
++            row->addWidget(cb, 1);
++            vbox->insertLayout(idx++, row);
++            return cb;
++        };
++
++        comboBoxReadingDirection =
++            makeComboRow(QStringLiteral("Reading direction:"), {QStringLiteral("RTL (Manga)"), QStringLiteral("LTR (Comic)")});
++        comboBoxPageLayout = makeComboRow(
++            QStringLiteral("Page layout:"),
++            {QStringLiteral("Fit Screen"), QStringLiteral("Full Width (Paged)"), QStringLiteral("Webtoon (Smart Paged)")});
++        comboBoxWifiSaver = makeComboRow(
++            QStringLiteral("Offline Wi-Fi saver:"),
++            {QStringLiteral("Off"), QStringLiteral("Ask"), QStringLiteral("Auto Turn Off")});
+     }
+ 
+     for (auto item : this->findChildren<QComboBox *>())
+@@ -126,8 +149,12 @@ void SettingsDialog::resetUI()
+         checkBoxAutoSplitSpreads->setChecked(settings->autoSplitSpreads);
+     if (checkBoxAutoContrast)
+         checkBoxAutoContrast->setChecked(settings->autoContrast);
+-    if (checkBoxWifiSaver)
+-        checkBoxWifiSaver->setChecked(settings->wifiSaver);
++    if (comboBoxReadingDirection)
++        comboBoxReadingDirection->setCurrentIndex(settings->readingDirectionRtl ? 0 : 1);
++    if (comboBoxPageLayout)
++        comboBoxPageLayout->setCurrentIndex(qBound(0, settings->pageLayoutMode, 2));
++    if (comboBoxWifiSaver)
++        comboBoxWifiSaver->setCurrentIndex(qBound(0, settings->wifiSaverMode, 2));
+     ui->lineEditProxy->setText(settings->proxy);
+     ui->checkBoxDoh->setChecked(settings->dohEnabled);
+     ui->checkBoxAutoUpdateSources->setChecked(settings->autoUpdateSources);
+@@ -196,8 +223,25 @@ void SettingsDialog::updateSettings()
+         settings->autoSplitSpreads = checkBoxAutoSplitSpreads->isChecked();
+     if (checkBoxAutoContrast)
+         settings->autoContrast = checkBoxAutoContrast->isChecked();
+-    if (checkBoxWifiSaver)
+-        settings->wifiSaver = checkBoxWifiSaver->isChecked();
++    if (comboBoxReadingDirection)
++    {
++        const bool newRtl = (comboBoxReadingDirection->currentIndex() == 0);
++        if (newRtl != settings->readingDirectionRtl)
++        {
++            settings->readingDirectionRtl = newRtl;
++            settings->tabAdvance = newRtl ? Left : Right;
++            settings->swipeAdvance = newRtl ? Right : Left;
++            ui->comboBoxTab->setCurrentIndex(settings->tabAdvance);
++            ui->comboBoxSwipe->setCurrentIndex(settings->swipeAdvance);
++        }
++    }
++    if (comboBoxPageLayout)
++        settings->pageLayoutMode = qBound(0, comboBoxPageLayout->currentIndex(), 2);
++    if (comboBoxWifiSaver)
++    {
++        settings->wifiSaverMode = qBound(0, comboBoxWifiSaver->currentIndex(), 2);
++        settings->wifiSaver = (settings->wifiSaverMode == 2);
++    }
+ 
+     const int cadences[] = {2, 4, 8, 16};
+     const int oldFlashCadence = settings->flashCadence;
+diff --git a/src/widgets/settingsdialog.h b/src/widgets/settingsdialog.h
+index f99b073..118b515 100644
+--- a/src/widgets/settingsdialog.h
++++ b/src/widgets/settingsdialog.h
+@@ -9,6 +9,7 @@
+ #include "utils.h"
+ 
+ class QCheckBox;
++class QComboBox;
+ 
+ namespace Ui
+ {
+@@ -57,5 +58,7 @@ private:
+     QCheckBox *checkBoxPanelMode = nullptr;
+     QCheckBox *checkBoxAutoSplitSpreads = nullptr;
+     QCheckBox *checkBoxAutoContrast = nullptr;
+-    QCheckBox *checkBoxWifiSaver = nullptr;
++    QComboBox *comboBoxReadingDirection = nullptr;
++    QComboBox *comboBoxPageLayout = nullptr;
++    QComboBox *comboBoxWifiSaver = nullptr;
+ };
+-- 
+2.34.1
+
