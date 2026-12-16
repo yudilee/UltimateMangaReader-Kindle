@@ -1,0 +1,376 @@
+From 2116f5b2702793cfa2b3762ce7cf6c78c44e0135 Mon Sep 17 00:00:00 2001
+From: yudilee <yudi@hartonomotor-group.com>
+Date: Wed, 16 Dec 2026 09:05:23 +0700
+Subject: [PATCH] Reader fixes, library search, favorite check on open, cache
+ size on More
+
+Fixes from the review of 0023:
+- the webtoon/full-width screenful is computed from the image widget, not the whole reader widget
+  (the page area is smaller while the bars show);
+- the last slice of a strip no longer steps back above the previous cut;
+- the layout pills are disabled while Guided View is on (it decides the regions itself);
+- the reading direction keeps its unification with the tap/swipe sides (commented).
+
+New:
+- title search in the Library toolbar (with clear button, the app's keyboard); it filters together
+  with the All/Unread/Updated filter and the sort, and updates the pagination;
+- the favorites are checked for new chapters once per session when the app connects
+  (checkFavoritesOnOpen, default on; a checkbox in Settings);
+- the Storage button of the More menu shows the cache size in MB.
+---
+ src/paneldetector.cpp             |  4 +++-
+ src/settings.cpp                  |  3 +++
+ src/settings.h                    |  2 ++
+ src/widgets/favoriteswidget.cpp   | 35 ++++++++++++++++++++++++++++++-
+ src/widgets/favoriteswidget.h     |  3 +++
+ src/widgets/mainwidget.cpp        | 25 ++++++++++++++++++++++
+ src/widgets/mainwidget.h          |  1 +
+ src/widgets/mangareaderwidget.cpp |  9 +++++++-
+ src/widgets/menudialog.cpp        | 13 ++++++++++++
+ src/widgets/menudialog.h          |  5 +++++
+ src/widgets/settingsdialog.cpp    |  2 ++
+ src/widgets/settingsdialog.ui     |  7 +++++++
+ 12 files changed, 106 insertions(+), 3 deletions(-)
+
+diff --git a/src/paneldetector.cpp b/src/paneldetector.cpp
+index 30f1307..adfe471 100644
+--- a/src/paneldetector.cpp
++++ b/src/paneldetector.cpp
+@@ -353,7 +353,9 @@ QVector<QRect> sliceVerticalStrip(const QImage &image, const QSize &viewportSize
+     {
+         if (y + sliceH >= image.height())
+         {
+-            const int startY = qMax(0, image.height() - sliceH);
++            // never above the last cut: with a small remainder the last slice would show part of
++            // the previous screen again
++            const int startY = qMax(y, image.height() - sliceH);
+             slices.append(QRect(0, startY, image.width(), image.height() - startY));
+             break;
+         }
+diff --git a/src/settings.cpp b/src/settings.cpp
+index d878dc0..bb8d03a 100644
+--- a/src/settings.cpp
++++ b/src/settings.cpp
+@@ -29,6 +29,7 @@ void Settings::resetToDefaults()
+     readingDirectionRtl = true;
+     pageLayoutMode = 0;  // Fit Screen
+     autoUpdateSources = true;
++    checkFavoritesOnOpen = true;
+     hideErrorMessages = false;
+     tabAdvance = Right;
+     swipeAdvance = Left;
+@@ -141,6 +142,8 @@ QDataStream &operator>>(QDataStream &str, Settings &m)
+     }
+     if (!str.atEnd())
+         str >> m.autoUpdateSources;
++    if (!str.atEnd())
++        str >> m.checkFavoritesOnOpen;
+     if (!str.atEnd())
+         str >> m.wifiSaverMode;
+     if (!str.atEnd())
+diff --git a/src/settings.h b/src/settings.h
+index 53d6e20..81e91b2 100644
+--- a/src/settings.h
++++ b/src/settings.h
+@@ -57,6 +57,8 @@ public:
+     int pageLayoutMode;
+     // Apply the source repository updates as soon as they are found (on open, as the original app)
+     bool autoUpdateSources;
++    // Check the favorites for new chapters once per session when online
++    bool checkFavoritesOnOpen;
+ 
+     // by the name of the source, the ones that aren't in it are enabled (see SourceRegistry)
+     QMap<QString, bool> enabledMangaSources;
+diff --git a/src/widgets/favoriteswidget.cpp b/src/widgets/favoriteswidget.cpp
+index 0546a26..df155e6 100644
+--- a/src/widgets/favoriteswidget.cpp
++++ b/src/widgets/favoriteswidget.cpp
+@@ -1,5 +1,7 @@
+ #include "favoriteswidget.h"
+ 
++#include "clineedit.h"
++
+ #include <QBoxLayout>
+ #include <QPainter>
+ #include <QPainterPath>
+@@ -45,6 +47,12 @@ public:
+         invalidateFilter();
+     }
+ 
++    void setSearchText(const QString &text)
++    {
++        searchText = text.trimmed();
++        invalidateFilter();
++    }
++
+     void setSortMode(int mode)
+     {
+         if (mode == 0)
+@@ -60,9 +68,11 @@ public:
+ protected:
+     bool filterAcceptsRow(int row, const QModelIndex &parent) const override
+     {
++        const QModelIndex idx = sourceModel()->index(row, 0, parent);
++        if (!searchText.isEmpty() && !idx.data(Qt::DisplayRole).toString().contains(searchText, Qt::CaseInsensitive))
++            return false;
+         if (filterMode == FilterAll)
+             return true;
+-        const QModelIndex idx = sourceModel()->index(row, 0, parent);
+         if (filterMode == FilterUnread)
+             return idx.data(UnreadRole).toInt() > 0;
+         return idx.data(UpdatedRole).toBool();
+@@ -79,6 +89,7 @@ protected:
+ 
+ private:
+     int filterMode = FilterAll;
++    QString searchText;
+ };
+ 
+ // Mihon-inspired high-contrast monochrome cover card delegate for E-Ink.
+@@ -274,6 +285,28 @@ void FavoritesWidget::adjustUI()
+         connect(pushButtonCheckUpdates, &QPushButton::clicked, this, &FavoritesWidget::onCheckUpdatesClicked);
+     }
+ 
++    // search over the titles; the keyboard is the one of MainWidget, like the Browse search
++    lineEditSearch = new CLineEdit(this);
++    lineEditSearch->setPlaceholderText(QStringLiteral("Search library…"));
++    lineEditSearch->setFixedHeight(SIZES.buttonSize + 6);
++    lineEditSearch->setClearButtonEnabled(true);
++    lineEditSearch->setFocusPolicy(Qt::StrongFocus);
++    if (auto *rootLayout = qobject_cast<QBoxLayout *>(this->layout()))
++    {
++        const int tbIdx = rootLayout->indexOf(ui->frameLibraryToolbar);
++        rootLayout->insertWidget(tbIdx >= 0 ? tbIdx + 1 : 0, lineEditSearch);
++    }
++    connect(lineEditSearch, &QLineEdit::textChanged, this,
++            [this](const QString &text)
++            {
++                if (auto *p = static_cast<LibraryProxy *>(proxy))
++                    p->setSearchText(text);
++            });
++    connect(lineEditSearch, &CLineEdit::keyboardRequested, this, [this]() { emit virtualKeyboardRequested(true); },
++            Qt::QueuedConnection);
++    connect(lineEditSearch, &CLineEdit::keyboardDismissed, this, [this]() { emit virtualKeyboardRequested(false); },
++            Qt::QueuedConnection);
++
+     // 1-tap "Continue Reading" banner right below the Library toolbar
+     if (auto *rootLayout = qobject_cast<QBoxLayout *>(this->layout()))
+     {
+diff --git a/src/widgets/favoriteswidget.h b/src/widgets/favoriteswidget.h
+index e3e7653..4a4f3b4 100644
+--- a/src/widgets/favoriteswidget.h
++++ b/src/widgets/favoriteswidget.h
+@@ -9,6 +9,7 @@
+ #include "sizes.h"
+ 
+ class QPushButton;
++class CLineEdit;
+ 
+ namespace Ui
+ {
+@@ -31,6 +32,7 @@ signals:
+     void favoriteClicked(QSharedPointer<MangaInfo> fav, bool current);
+     void browseRequested();
+     void error(const QString &error);
++    void virtualKeyboardRequested(bool show);
+ 
+ protected:
+     void resizeEvent(QResizeEvent *event) override;
+@@ -62,6 +64,7 @@ private:
+ 
+     QPushButton *pushButtonCheckUpdates = nullptr;
+     QPushButton *pushButtonContinueReading = nullptr;
++    CLineEdit *lineEditSearch = nullptr;
+     void updateContinueBanner();
+     void onContinueReadingClicked();
+     void onCheckUpdatesClicked();
+diff --git a/src/widgets/mainwidget.cpp b/src/widgets/mainwidget.cpp
+index 8994a30..c796150 100644
+--- a/src/widgets/mainwidget.cpp
++++ b/src/widgets/mainwidget.cpp
+@@ -115,6 +115,30 @@ MainWidget::MainWidget(QWidget *parent)
+     if (core->networkManager->connected)
+         QTimer::singleShot(3000, this, [this]() { checkSourceUpdates(); });
+ 
++    // the favorites are checked for new chapters once per session, as soon as the app is online
++    // (the same as the Check button of the Library; a setting turns it off)
++    QObject::connect(core->networkManager, &NetworkManager::connectionStatusChanged, this,
++                     [this](bool connected)
++                     {
++                         if (connected && !favoritesChecked && core->settings.checkFavoritesOnOpen &&
++                             core->favoritesManager->count() > 0)
++                         {
++                             favoritesChecked = true;
++                             core->favoritesManager->updateInfos();
++                         }
++                     });
++    if (core->networkManager->connected)
++        QTimer::singleShot(4000, this,
++                           [this]()
++                           {
++                               if (!favoritesChecked && core->settings.checkFavoritesOnOpen &&
++                                   core->favoritesManager->count() > 0)
++                               {
++                                   favoritesChecked = true;
++                                   core->favoritesManager->updateInfos();
++                               }
++                           });
++
+     // MangaChapterDownloadManager
+     QObject::connect(core->mangaChapterDownloadManager, &MangaChapterDownloadManager::error, this,
+                      &MainWidget::showErrorMessage);
+@@ -589,6 +613,7 @@ void MainWidget::setupVirtualKeyboard()
+     ui->verticalLayoutKeyboardContainer->insertWidget(0, virtualKeyboard);
+ 
+     connect(ui->homeWidget, &HomeWidget::virtualKeyboardRequested, this, &MainWidget::enableVirtualKeyboard);
++    connect(ui->favoritesWidget, &FavoritesWidget::virtualKeyboardRequested, this, &MainWidget::enableVirtualKeyboard);
+     // the hardware buttons
+     ui->homeWidget->installEventFilter(this);
+ }
+diff --git a/src/widgets/mainwidget.h b/src/widgets/mainwidget.h
+index 44dc9d3..01b331c 100644
+--- a/src/widgets/mainwidget.h
++++ b/src/widgets/mainwidget.h
+@@ -125,6 +125,7 @@ private:
+     SourceRepositoryDialog *sourceRepositoryDialog;
+ 
+     bool sourceUpdatesChecked;
++    bool favoritesChecked = false;
+     std::optional<SourceUpdater::Changes> pendingSourceUpdate;
+ 
+     QIcon wifiIcons[2];
+diff --git a/src/widgets/mangareaderwidget.cpp b/src/widgets/mangareaderwidget.cpp
+index 8b623a9..29d5cf3 100644
+--- a/src/widgets/mangareaderwidget.cpp
++++ b/src/widgets/mangareaderwidget.cpp
+@@ -503,7 +503,8 @@ void MangaReaderWidget::computePageRegions(const QSharedPointer<QImage> &img)
+ 
+     const bool rtl = settings->readingDirectionRtl;
+     const qreal dpr = devicePixelRatioF();
+-    const QSize viewportDev(qMax(100, qRound(width() * dpr)), qMax(100, qRound(height() * dpr)));
++    const QSize viewportDev(qMax(100, qRound(ui->mangaImageWidget->width() * dpr)),
++                            qMax(100, qRound(ui->mangaImageWidget->height() * dpr)));
+ 
+     if (settings->panelMode)
+     {
+@@ -649,6 +650,10 @@ void MangaReaderWidget::openReaderPrefsDialog()
+         stylePill(btnFit, settings->pageLayoutMode == 0);
+         stylePill(btnFull, settings->pageLayoutMode == 1);
+         stylePill(btnWeb, settings->pageLayoutMode == 2);
++        // Guided View decides the regions itself: the layout modes can't apply while it is on
++        btnFit->setEnabled(!settings->panelMode);
++        btnFull->setEnabled(!settings->panelMode);
++        btnWeb->setEnabled(!settings->panelMode);
+     };
+     refreshPills();
+ 
+@@ -663,6 +668,7 @@ void MangaReaderWidget::openReaderPrefsDialog()
+             [&]()
+             {
+                 settings->readingDirectionRtl = true;
++                // the unified direction: RTL advances to the left (tap left / swipe right)
+                 settings->tabAdvance = Left;
+                 settings->swipeAdvance = Right;
+                 refreshPills();
+@@ -702,6 +708,7 @@ void MangaReaderWidget::openReaderPrefsDialog()
+             [&](bool on)
+             {
+                 settings->panelMode = on;
++                refreshPills();
+                 applyNow();
+             });
+     connect(cbSpreads, &QCheckBox::toggled, &dlg,
+diff --git a/src/widgets/menudialog.cpp b/src/widgets/menudialog.cpp
+index c1471e8..625970b 100644
+--- a/src/widgets/menudialog.cpp
++++ b/src/widgets/menudialog.cpp
+@@ -1,5 +1,10 @@
+ #include "menudialog.h"
+ 
++#include <QShowEvent>
++
++#include "staticsettings.h"
++#include "utils.h"
++
+ #include "ui_menudialog.h"
+ 
+ MenuDialog::MenuDialog(QWidget *parent) : QDialog(parent), ui(new Ui::MenuDialog)
+@@ -31,6 +36,14 @@ MenuDialog::~MenuDialog()
+     delete ui;
+ }
+ 
++void MenuDialog::showEvent(QShowEvent *event)
++{
++    QDialog::showEvent(event);
++    // the cache size on the button: the Storage dialog has the breakdown
++    const qint64 cacheMb = dirSize(CONF.cacheDir + QLatin1Char('/')) / (1024 * 1024);
++    ui->pushButtonClearDownloads->setText(QStringLiteral("Storage · %1 MB").arg(cacheMb));
++}
++
+ void MenuDialog::on_toolButtonMenu_clicked()
+ {
+     close();
+diff --git a/src/widgets/menudialog.h b/src/widgets/menudialog.h
+index b56e095..4b50645 100644
+--- a/src/widgets/menudialog.h
++++ b/src/widgets/menudialog.h
+@@ -2,6 +2,8 @@
+ 
+ #include <QDialog>
+ 
++class QShowEvent;
++
+ #include "sizes.h"
+ 
+ enum MenuButton
+@@ -40,6 +42,9 @@ private slots:
+ signals:
+     void screenshotClicked();
+ 
++protected:
++    void showEvent(QShowEvent *event) override;
++
+ private:
+     Ui::MenuDialog *ui;
+ };
+diff --git a/src/widgets/settingsdialog.cpp b/src/widgets/settingsdialog.cpp
+index 73596d8..e50a9cd 100644
+--- a/src/widgets/settingsdialog.cpp
++++ b/src/widgets/settingsdialog.cpp
+@@ -158,6 +158,7 @@ void SettingsDialog::resetUI()
+     ui->lineEditProxy->setText(settings->proxy);
+     ui->checkBoxDoh->setChecked(settings->dohEnabled);
+     ui->checkBoxAutoUpdateSources->setChecked(settings->autoUpdateSources);
++    ui->checkBoxCheckFavoritesOnOpen->setChecked(settings->checkFavoritesOnOpen);
+     ui->lineEditDohServer->setText(settings->dohServer);
+ 
+     // a url has no spaces where it could wrap
+@@ -215,6 +216,7 @@ void SettingsDialog::updateSettings()
+         emit proxyChanged();
+ 
+     settings->autoUpdateSources = ui->checkBoxAutoUpdateSources->isChecked();
++    settings->checkFavoritesOnOpen = ui->checkBoxCheckFavoritesOnOpen->isChecked();
+     settings->pageGamma = qBound(-10, ui->horizontalSliderGamma->value(), 10);
+     settings->readerFooter = ui->checkBoxReaderFooter->isChecked();
+     if (checkBoxPanelMode)
+diff --git a/src/widgets/settingsdialog.ui b/src/widgets/settingsdialog.ui
+index aef53e7..d2bfd89 100644
+--- a/src/widgets/settingsdialog.ui
++++ b/src/widgets/settingsdialog.ui
+@@ -557,6 +557,13 @@ very long pages (requires clear cache)</string>
+          </property>
+         </widget>
+        </item>
++       <item>
++        <widget class="QCheckBox" name="checkBoxCheckFavoritesOnOpen">
++         <property name="text">
++          <string>Check favorites for new chapters on open</string>
++         </property>
++        </widget>
++       </item>
+        <item>
+         <layout class="QHBoxLayout" name="horizontalLayoutProxy">
+          <item>
+-- 
+2.34.1
+

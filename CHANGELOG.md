@@ -186,6 +186,21 @@ Bundled sources (`umr/sources/`, installed to `bin/cache/sources/`):
   overlap when there is none), so panels are stepped by tap on e-ink.
 * **README** gained three screenshots (library grid, source picker, reader HUD).
 
+
+## 12. Reader fixes, library search, favorite check on open (patch 0024)
+
+* **Reader layout fixes** — the webtoon/full-width screenful is computed from the page area (the image
+  widget), not the whole reader widget, so it is right while the bars are showing; the last slice of
+  a long strip no longer steps back above the previous cut; the layout pills are disabled while
+  Guided View is on (it decides the regions itself).
+* **Library search** — a title search field in the Library toolbar (clear button, the app's keyboard)
+  that works together with the All/Unread/Updated filter and the sort, and updates the pagination.
+* **Favorites checked on open** — once per session, when the app connects (or a few seconds after the
+  start when it is already online), the favorites are checked for new chapters; a checkbox in
+  Settings turns it off (`checkFavoritesOnOpen`, default on).
+* **Cache size on the More button** — the Storage entry shows the cache size in MB; the dialog has
+  the breakdown.
+
 ---
 
 ## Known limitations
