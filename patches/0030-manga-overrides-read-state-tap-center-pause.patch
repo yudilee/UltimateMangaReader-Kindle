@@ -1,0 +1,745 @@
+From ed942ac9dac4c164cba0587ff1861cdabf25954c Mon Sep 17 00:00:00 2001
+From: yudilee <yudi@hartonomotor-group.com>
+Date: Wed, 16 Dec 2026 09:48:31 +0700
+Subject: [PATCH] Per-manga reading overrides, read/unread marks, center-tap
+ action, download pause
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+- MangaInfo stores rtlOverride/layoutOverride (-1 = follow the settings; appended to mangainfo.dat,
+  old files still read). The Read sheet of the reader now sets the manga's direction and layout; the
+  Settings dialog stays the default; taps/swipes follow the effective direction. The reader gets the
+  manga from currentMangaChanged (this also fixes the ★ of 0028, which was never told its manga, so
+  bookmarking in the reader did nothing).
+- Marks: a new Read button on the manga info header opens a checked list of the chapters (newest
+  first) with Apply: the reading state is one run, so the last checked chapter is the position
+  (chapter 0 is the lowest there is).
+- Settings -> Tap center: Open menu (default) / Next page / Previous page; the sides still turn the
+  page and the top/bottom bands still open the menu.
+- Downloads: Pause/Resume in the Download Status dialog (DownloadQueue::setPaused stops starting new
+  image downloads, the running ones finish; Resume continues), retry failed as before.
+---
+ src/downloadqueue.cpp                |   9 ++
+ src/downloadqueue.h                  |   3 +
+ src/mangachapterdownloadmanager.cpp  |   6 ++
+ src/mangachapterdownloadmanager.h    |   2 +
+ src/mangainfo.cpp                    |   5 +-
+ src/mangainfo.h                      |   5 +
+ src/settings.cpp                     |   3 +
+ src/settings.h                       |   2 +
+ src/widgets/downloadstatusdialog.cpp |  22 +++++
+ src/widgets/downloadstatusdialog.h   |   5 +
+ src/widgets/mainwidget.cpp           |  11 +++
+ src/widgets/mangainfowidget.cpp      |  93 +++++++++++++++++++
+ src/widgets/mangainfowidget.h        |   2 +
+ src/widgets/mangareaderwidget.cpp    | 134 +++++++++++++++++++--------
+ src/widgets/mangareaderwidget.h      |   9 +-
+ src/widgets/settingsdialog.cpp       |   5 +
+ src/widgets/settingsdialog.h         |   2 +
+ 17 files changed, 276 insertions(+), 42 deletions(-)
+
+diff --git a/src/downloadqueue.cpp b/src/downloadqueue.cpp
+index 1c8a86e..ca0d506 100644
+--- a/src/downloadqueue.cpp
++++ b/src/downloadqueue.cpp
+@@ -52,10 +52,19 @@ DownloadQueue::DownloadQueue(NetworkManager* networkManager, const QList<FileDow
+ 
+ void DownloadQueue::start()
+ {
++    if (paused)
++        return;
+     while (!jobDescriptorQueue.empty() && runningJobs < parallelDownloads)
+         startSingle();
+ }
+ 
++void DownloadQueue::setPaused(bool pause)
++{
++    paused = pause;
++    if (!paused)
++        start();
++}
++
+ void DownloadQueue::startSingle()
+ {
+     if (jobDescriptorQueue.empty())
+diff --git a/src/downloadqueue.h b/src/downloadqueue.h
+index 86385da..a7d4177 100644
+--- a/src/downloadqueue.h
++++ b/src/downloadqueue.h
+@@ -43,8 +43,11 @@ public:
+     Error lastError;
+ 
+     bool cancelOnError;
++    bool paused = false;
+ 
+     void start();
++    // Stops starting downloads; the running ones finish, the rest wait for a setPaused(false).
++    void setPaused(bool pause);
+     void appendDownload(const FileDownloadDescriptor &urlAndPaths);
+     void appendDownloads(const QList<FileDownloadDescriptor> &urlAndPaths);
+     // Drops the downloads that didn't start yet.
+diff --git a/src/mangachapterdownloadmanager.cpp b/src/mangachapterdownloadmanager.cpp
+index ee0b685..04443ac 100644
+--- a/src/mangachapterdownloadmanager.cpp
++++ b/src/mangachapterdownloadmanager.cpp
+@@ -214,9 +214,15 @@ Task<> MangaChapterDownloadManager::runJob(MangaChapterRange job)
+     downloadQueue.appendDownloads(imageDescriptors);
+ }
+ 
++void MangaChapterDownloadManager::pauseDownloads(bool pause)
++{
++    downloadQueue.setPaused(pause);
++}
++
+ void MangaChapterDownloadManager::downloadMangaChapters(QSharedPointer<MangaInfo> mangaInfo, int fromChapter,
+                                                         int toChapterInclusive)
+ {
++    downloadQueue.setPaused(false);
+     // a new start, the failures of the earlier downloads aren't retried anymore
+     if (!running && downloadJobs.isEmpty())
+         failedChapters.clear();
+diff --git a/src/mangachapterdownloadmanager.h b/src/mangachapterdownloadmanager.h
+index b9d62b9..33d138b 100644
+--- a/src/mangachapterdownloadmanager.h
++++ b/src/mangachapterdownloadmanager.h
+@@ -24,6 +24,8 @@ public:
+                                 QObject *parent = nullptr);
+ 
+     void cancelDownloads();
++    // pauses the image downloads; the chapters keep their place
++    void pauseDownloads(bool pause);
+     bool isRunning() const { return running; }
+     void downloadMangaChapters(QSharedPointer<MangaInfo> mangaInfo, int fromChapter, int toChapterInclusive);
+     // downloads the chapters again that didn't complete since the downloads were started
+diff --git a/src/mangainfo.cpp b/src/mangainfo.cpp
+index a07f4fc..fc50051 100644
+--- a/src/mangainfo.cpp
++++ b/src/mangainfo.cpp
+@@ -23,6 +23,9 @@ QSharedPointer<MangaInfo> MangaInfo::deserialize(const QString &path)
+     if (readCacheFileHeader(in, CacheFile::MangaInfo))
+         in >> mi->sourceName >> mi->title >> mi->url >> mi->author >> mi->artist >> mi->releaseYear >> mi->status >>
+             mi->genres >> mi->summary >> mi->coverUrl >> mi->coverPath >> mi->chapters;
++    // files of the older app end here: they follow the settings
++    if (in.status() == QDataStream::Ok && !in.atEnd())
++        in >> mi->rtlOverride >> mi->layoutOverride;
+ 
+     if (in.status() != QDataStream::Ok || mi->url.isEmpty())
+     {
+@@ -54,7 +57,7 @@ void MangaInfo::serialize()
+     QDataStream out(&file);
+     writeCacheFileHeader(out, CacheFile::MangaInfo);
+     out << sourceName << title << url << author << artist << releaseYear << status << genres << summary
+-        << coverUrl << CONF.relativeCachePath(coverPath) << chapters;
++        << coverUrl << CONF.relativeCachePath(coverPath) << chapters << rtlOverride << layoutOverride;
+     if (out.status() != QDataStream::Ok || !file.commit())
+         qDebug() << "Couldn't save the info of" << title;
+ }
+diff --git a/src/mangainfo.h b/src/mangainfo.h
+index 0873a7a..714000a 100644
+--- a/src/mangainfo.h
++++ b/src/mangainfo.h
+@@ -33,6 +33,11 @@ public:
+ 
+     QString sourceName;
+ 
++    // Per-manga reading preferences from the Read sheet: -1 = follow the settings
++    // (rtl: 0 LTR, 1 RTL; layout: 0 Fit Screen, 1 Full Width, 2 Webtoon)
++    int rtlOverride = -1;
++    int layoutOverride = -1;
++
+     bool updated;
+ 
+     MangaChapterCollection chapters;
+diff --git a/src/settings.cpp b/src/settings.cpp
+index bb8d03a..5c2ea6c 100644
+--- a/src/settings.cpp
++++ b/src/settings.cpp
+@@ -30,6 +30,7 @@ void Settings::resetToDefaults()
+     pageLayoutMode = 0;  // Fit Screen
+     autoUpdateSources = true;
+     checkFavoritesOnOpen = true;
++    tapCenterAction = 0;
+     hideErrorMessages = false;
+     tabAdvance = Right;
+     swipeAdvance = Left;
+@@ -144,6 +145,8 @@ QDataStream &operator>>(QDataStream &str, Settings &m)
+         str >> m.autoUpdateSources;
+     if (!str.atEnd())
+         str >> m.checkFavoritesOnOpen;
++    if (!str.atEnd())
++        str >> m.tapCenterAction;
+     if (!str.atEnd())
+         str >> m.wifiSaverMode;
+     if (!str.atEnd())
+diff --git a/src/settings.h b/src/settings.h
+index 81e91b2..0d6548a 100644
+--- a/src/settings.h
++++ b/src/settings.h
+@@ -59,6 +59,8 @@ public:
+     bool autoUpdateSources;
+     // Check the favorites for new chapters once per session when online
+     bool checkFavoritesOnOpen;
++    // 0 = open the menu (default), 1 = next page, 2 = previous page
++    int tapCenterAction;
+ 
+     // by the name of the source, the ones that aren't in it are enabled (see SourceRegistry)
+     QMap<QString, bool> enabledMangaSources;
+diff --git a/src/widgets/downloadstatusdialog.cpp b/src/widgets/downloadstatusdialog.cpp
+index d151430..3fc4a1d 100644
+--- a/src/widgets/downloadstatusdialog.cpp
++++ b/src/widgets/downloadstatusdialog.cpp
+@@ -1,5 +1,8 @@
+ #include "downloadstatusdialog.h"
+ 
++#include <QHBoxLayout>
++#include <QPushButton>
++
+ #include "ui_downloadstatusdialog.h"
+ 
+ DownloadStatusDialog::DownloadStatusDialog(QWidget *parent)
+@@ -20,6 +23,21 @@ void DownloadStatusDialog::adjustUI()
+     ui->pushButtonCancel->setProperty("type", "pager");
+     ui->pushButtonOk->setProperty("type", "primary");
+     ui->pushButtonRetry->setProperty("type", "primary");
++    pushButtonPause = new QPushButton(QStringLiteral("Pause"), this);
++    pushButtonPause->setFocusPolicy(Qt::NoFocus);
++    pushButtonPause->setProperty("type", "pager");
++    pushButtonPause->setFixedHeight(SIZES.buttonSize + 4);
++    if (auto *row = qobject_cast<QHBoxLayout *>(ui->horizontalLayout))
++        row->insertWidget(0, pushButtonPause);
++    connect(pushButtonPause, &QPushButton::clicked, this,
++            [this]()
++            {
++                paused = !paused;
++                pushButtonPause->setText(paused ? QStringLiteral("Resume") : QStringLiteral("Pause"));
++                if (ui->labelStatus && paused)
++                    ui->labelStatus->setText(QStringLiteral("Paused"));
++                emit pauseDownloads(paused);
++            });
+     ui->pushButtonCancel->setFixedHeight(SIZES.buttonSize + 4);
+     ui->pushButtonOk->setFixedHeight(SIZES.buttonSize + 4);
+     ui->pushButtonRetry->setFixedHeight(SIZES.buttonSize + 4);
+@@ -65,6 +83,9 @@ void DownloadStatusDialog::downloadStart(const QString &mangaTitle)
+     ui->pushButtonCancel->show();
+     ui->pushButtonRetry->hide();
+     ui->pushButtonOk->hide();
++    paused = false;
++    pushButtonPause->setText(QStringLiteral("Pause"));
++    pushButtonPause->show();
+ 
+     if (parentWidget())
+     {
+@@ -144,6 +165,7 @@ void DownloadStatusDialog::downloadCompleted(int failedChapters)
+     qDebug() << msg;
+ 
+     ui->pushButtonCancel->hide();
++    pushButtonPause->hide();
+     ui->pushButtonRetry->setVisible(failedChapters > 0);
+     ui->pushButtonOk->show();
+ }
+diff --git a/src/widgets/downloadstatusdialog.h b/src/widgets/downloadstatusdialog.h
+index 4c04a4d..dd3f67b 100644
+--- a/src/widgets/downloadstatusdialog.h
++++ b/src/widgets/downloadstatusdialog.h
+@@ -3,6 +3,8 @@
+ #include <QDialog>
+ #include <QMessageBox>
+ 
++class QPushButton;
++
+ #include "sizes.h"
+ #include "utils.h"
+ 
+@@ -27,6 +29,7 @@ public:
+ 
+ signals:
+     void abortDownloads();
++    void pauseDownloads(bool paused);
+     void retryFailed();
+ 
+ private slots:
+@@ -41,8 +44,10 @@ private:
+     void adjustUI();
+     void checkFreeMem();
+     void updateErrors();
++    QPushButton *pushButtonPause = nullptr;
+     int pagelistDownloadErrors;
+     int pageDownloadErrors;
+     int imageDownloadErrors;
+     bool cancelled;
++    bool paused = false;
+ };
+diff --git a/src/widgets/mainwidget.cpp b/src/widgets/mainwidget.cpp
+index 33f3157..5ebc27c 100644
+--- a/src/widgets/mainwidget.cpp
++++ b/src/widgets/mainwidget.cpp
+@@ -85,6 +85,9 @@ MainWidget::MainWidget(QWidget *parent)
+                          core->mangaChapterDownloadManager->downloadMangaChapters(m, f, t);
+                      });
+ 
++    QObject::connect(downloadStatusDialog, &DownloadStatusDialog::pauseDownloads, core->mangaChapterDownloadManager,
++                     &MangaChapterDownloadManager::pauseDownloads);
++
+     QObject::connect(downloadStatusDialog, &DownloadStatusDialog::abortDownloads,
+                      core->mangaChapterDownloadManager, &MangaChapterDownloadManager::cancelDownloads);
+ 
+@@ -196,6 +199,14 @@ MainWidget::MainWidget(QWidget *parent)
+     QObject::connect(core->mangaController, &MangaController::currentIndexChanged, ui->mangaReaderWidget,
+                      &MangaReaderWidget::updateCurrentIndex);
+ 
++    // the bookmarks (★ in the reader) and the reading overrides are kept by the manga
++    QObject::connect(core->mangaController, &MangaController::currentMangaChanged, ui->mangaReaderWidget,
++                     [this](QSharedPointer<MangaInfo> manga)
++                     {
++                         if (manga)
++                             ui->mangaReaderWidget->setManga(manga);
++                     });
++
+     QObject::connect(core->mangaController, &MangaController::currentImageChanged, ui->mangaReaderWidget,
+                      &MangaReaderWidget::showImage);
+ 
+diff --git a/src/widgets/mangainfowidget.cpp b/src/widgets/mangainfowidget.cpp
+index 4780bb4..e879acb 100644
+--- a/src/widgets/mangainfowidget.cpp
++++ b/src/widgets/mangainfowidget.cpp
+@@ -84,6 +84,14 @@ void MangaInfoWidget::adjustUI()
+         pushButtonBookmarks->setFixedHeight(SIZES.buttonSize);
+         hdrLayout->insertWidget(dlIdx >= 0 ? dlIdx : hdrLayout->count(), pushButtonBookmarks);
+         connect(pushButtonBookmarks, &QPushButton::clicked, this, &MangaInfoWidget::openBookmarksDialog);
++
++        // read/unread state of the chapters without opening them
++        pushButtonReadState = new QPushButton(QStringLiteral("Read"), ui->toolButtonDownload->parentWidget());
++        pushButtonReadState->setFocusPolicy(Qt::NoFocus);
++        pushButtonReadState->setProperty("type", "pager");
++        pushButtonReadState->setFixedHeight(SIZES.buttonSize);
++        hdrLayout->insertWidget(dlIdx >= 0 ? dlIdx : hdrLayout->count(), pushButtonReadState);
++        connect(pushButtonReadState, &QPushButton::clicked, this, &MangaInfoWidget::openReadStateDialog);
+     }
+ 
+     ui->labelMangaInfoCover->setScaledContents(false);
+@@ -632,3 +640,88 @@ void MangaInfoWidget::openBookmarksDialog()
+ 
+     dlg.exec();
+ }
++
++void MangaInfoWidget::openReadStateDialog()
++{
++    if (!currentmanga)
++        return;
++
++    ReadingProgress progress(currentmanga->sourceName, currentmanga->url);
++    const bool hasProgress = progress.deserialize(currentmanga->sourceName, currentmanga->url);
++    progress.locate(currentmanga->chapters);
++
++    QDialog dlg(this);
++    dlg.setWindowFlags(Qt::Popup);
++    dlg.setWindowTitle(QStringLiteral("Read state"));
++    const QRect parentGeo = window()->geometry();
++    dlg.resize(parentGeo.width() * 88 / 100, parentGeo.height() * 74 / 100);
++    dlg.move(parentGeo.x() + (parentGeo.width() - dlg.width()) / 2,
++             parentGeo.y() + (parentGeo.height() - dlg.height()) / 2);
++
++    auto *vbox = new QVBoxLayout(&dlg);
++    vbox->setContentsMargins(16, 16, 16, 16);
++    vbox->setSpacing(10);
++
++    auto *titleLbl = new QLabel(QStringLiteral("Read chapters — %1").arg(currentmanga->title), &dlg);
++    titleLbl->setWordWrap(true);
++    titleLbl->setStyleSheet(QStringLiteral("font-size: 10.5pt; font-weight: bold;"));
++    vbox->addWidget(titleLbl);
++
++    auto *hint = new QLabel(QStringLiteral("Checked chapters count as read; the reading state is one "
++                                           "run, so the last checked chapter is the reading position."),
++                            &dlg);
++    hint->setWordWrap(true);
++    hint->setStyleSheet(QStringLiteral("font-size: 8pt;"));
++    vbox->addWidget(hint);
++
++    auto *listWidget = new QListWidget(&dlg);
++    activateScroller(listWidget);
++    // newest first, like the chapter list of the page
++    for (int i = currentmanga->chapters.size() - 1; i >= 0; i--)
++    {
++        const auto &chapter = currentmanga->chapters[i];
++        auto *item = new QListWidgetItem(QStringLiteral("%1: %2").arg(i + 1).arg(chapter.chapterTitle), listWidget);
++        item->setFlags(item->flags() | Qt::ItemIsUserCheckable);
++        item->setCheckState((hasProgress && i <= progress.index.chapter) ? Qt::Checked : Qt::Unchecked);
++        item->setData(Qt::UserRole, i);
++    }
++    vbox->addWidget(listWidget, 1);
++
++    auto *btnApply = new QPushButton(QStringLiteral("Apply"), &dlg);
++    auto *btnDone = new QPushButton(QStringLiteral("Done"), &dlg);
++    btnApply->setProperty("type", "primary");
++    btnDone->setProperty("type", "pager");
++    btnApply->setFocusPolicy(Qt::NoFocus);
++    btnDone->setFocusPolicy(Qt::NoFocus);
++    btnApply->setFixedHeight(SIZES.buttonSize + 4);
++    btnDone->setFixedHeight(SIZES.buttonSize + 4);
++    auto *btnRow = new QHBoxLayout();
++    btnRow->addWidget(btnDone);
++    btnRow->addWidget(btnApply);
++    vbox->addLayout(btnRow);
++
++    connect(btnApply, &QPushButton::clicked, &dlg,
++            [&]()
++            {
++                int lastRead = -1;
++                for (int row = 0; row < listWidget->count(); row++)
++                {
++                    const auto *item = listWidget->item(row);
++                    if (item->checkState() == Qt::Checked)
++                        lastRead = qMax(lastRead, item->data(Qt::UserRole).toInt());
++                }
++
++                // the reading state is one run of read chapters: the last checked one is the position
++                const int chapter = qMax(0, lastRead);
++                ReadingProgress changed;
++                changed.index = {chapter, 0};
++                changed.chapterUrl = currentmanga->chapters[chapter].chapterUrl;
++                changed.numChapters = currentmanga->chapters.size();
++                changed.numPages = currentmanga->chapters[chapter].pages.size();
++                changed.serialize(currentmanga->sourceName, currentmanga->url);
++                updateInfos();
++            });
++    connect(btnDone, &QPushButton::clicked, &dlg, &QDialog::accept);
++
++    dlg.exec();
++}
+diff --git a/src/widgets/mangainfowidget.h b/src/widgets/mangainfowidget.h
+index 1f156b4..8d2ab86 100644
+--- a/src/widgets/mangainfowidget.h
++++ b/src/widgets/mangainfowidget.h
+@@ -59,10 +59,12 @@ private:
+     bool summaryExpanded = false;
+     QPushButton *pushButtonClearDownloads = nullptr;
+     QPushButton *pushButtonBookmarks = nullptr;
++    QPushButton *pushButtonReadState = nullptr;
+ 
+     void adjustUI();
+     void openClearDownloadsDialog();
+     void openBookmarksDialog();
++    void openReadStateDialog();
+     void updateClearDownloadsButton();
+ 
+     void updateInfos();
+diff --git a/src/widgets/mangareaderwidget.cpp b/src/widgets/mangareaderwidget.cpp
+index 4b579cf..0a1be04 100644
+--- a/src/widgets/mangareaderwidget.cpp
++++ b/src/widgets/mangareaderwidget.cpp
+@@ -229,12 +229,12 @@ bool MangaReaderWidget::gestureEvent(QGestureEvent *event)
+         else if (angle > 155 && angle < 205)
+         {
+             handleAdvance(
+-                conditionalReverse(Forward, settings->swipeAdvance != AdvancePageGestureDirection::Left));
++                conditionalReverse(Forward, effectiveSwipeSide() != AdvancePageGestureDirection::Left));
+         }
+         else if (angle > 335 || angle < 25)
+         {
+             handleAdvance(
+-                conditionalReverse(Forward, settings->swipeAdvance != AdvancePageGestureDirection::Right));
++                conditionalReverse(Forward, effectiveSwipeSide() != AdvancePageGestureDirection::Right));
+         }
+         else if (swipe->hotSpot().y() < this->height() * SIZES.readerBottomMenuThreshold && angle > 245 &&
+                  angle < 295)
+@@ -258,19 +258,29 @@ bool MangaReaderWidget::gestureEvent(QGestureEvent *event)
+                 showMenuBar(false);
+         }
+         else if (pos.y() < this->height() * SIZES.readerBottomMenuThreshold ||
+-                 pos.y() > this->height() * (1.0 - SIZES.readerBottomMenuThreshold) ||
+-                 (pos.x() > this->width() * SIZES.readerPageSideThreshold &&
+-                  pos.x() < this->width() * (1 - SIZES.readerPageSideThreshold)))
++                 pos.y() > this->height() * (1.0 - SIZES.readerBottomMenuThreshold))
+         {
+             showMenuBar(true);
+         }
++        else if (pos.x() > this->width() * SIZES.readerPageSideThreshold &&
++                 pos.x() < this->width() * (1 - SIZES.readerPageSideThreshold))
++        {
++            // the center band: the menu (default), or a page turn if the setting says so
++            const int action = settings ? settings->tapCenterAction : 0;
++            if (action == 1)
++                handleAdvance(Forward);
++            else if (action == 2)
++                handleAdvance(Backward);
++            else
++                showMenuBar(true);
++        }
+         else
+         {
+             if (perfLoggingEnabled())
+                 qDebug() << "[perf] tap";
+             auto tabSide = pos.x() < this->width() / 2 ? Left : Right;
+ 
+-            handleAdvance(conditionalReverse(Forward, settings->tabAdvance != tabSide));
++            handleAdvance(conditionalReverse(Forward, effectiveTabSide() != tabSide));
+         }
+     }
+ 
+@@ -285,12 +295,44 @@ void MangaReaderWidget::updateMenuBar()
+     ui->batteryIcon->updateIcon();
+ }
+ 
+-void MangaReaderWidget::setManga(const QString &sourceName, const QString &mangaUrl)
++void MangaReaderWidget::setManga(QSharedPointer<MangaInfo> manga)
+ {
+-    mangaSourceName = sourceName;
+-    this->mangaUrl = mangaUrl;
++    this->manga = manga;
++    mangaSourceName = manga ? manga->sourceName : QString();
++    mangaUrl = manga ? manga->url : QString();
+     bookmarks = BookmarkStore::load(mangaSourceName, mangaUrl);
+     updateBookmarkButton();
++    applyReaderOptions();
++}
++
++// The per-manga overrides of the Read sheet, else the defaults of the settings.
++bool MangaReaderWidget::effectiveRtl() const
++{
++    if (manga && manga->rtlOverride >= 0)
++        return manga->rtlOverride != 0;
++    return settings ? settings->readingDirectionRtl : true;
++}
++
++int MangaReaderWidget::effectivePageLayout() const
++{
++    if (manga && manga->layoutOverride >= 0)
++        return manga->layoutOverride;
++    return settings ? settings->pageLayoutMode : 0;
++}
++
++// the side that advances the page (a manga of the other direction follows its own)
++AdvancePageGestureDirection MangaReaderWidget::effectiveTabSide() const
++{
++    if (manga && manga->rtlOverride >= 0)
++        return effectiveRtl() ? Left : Right;
++    return settings ? settings->tabAdvance : Left;
++}
++
++AdvancePageGestureDirection MangaReaderWidget::effectiveSwipeSide() const
++{
++    if (manga && manga->rtlOverride >= 0)
++        return effectiveRtl() ? Right : Left;
++    return settings ? settings->swipeAdvance : Right;
+ }
+ 
+ void MangaReaderWidget::toggleBookmark()
+@@ -568,7 +610,7 @@ void MangaReaderWidget::computePageRegions(const QSharedPointer<QImage> &img)
+         return;
+     }
+ 
+-    const bool rtl = settings->readingDirectionRtl;
++    const bool rtl = effectiveRtl();
+     const qreal dpr = devicePixelRatioF();
+     const QSize viewportDev(qMax(100, qRound(ui->mangaImageWidget->width() * dpr)),
+                             qMax(100, qRound(ui->mangaImageWidget->height() * dpr)));
+@@ -577,12 +619,12 @@ void MangaReaderWidget::computePageRegions(const QSharedPointer<QImage> &img)
+     {
+         activeRegions = detectMangaPanels(*img, rtl);
+     }
+-    else if (settings->pageLayoutMode == 2)
++    else if (effectivePageLayout() == 2)
+     {
+         // Webtoon (Smart Paged): gutter-aware vertical slicing for E-Ink
+         activeRegions = sliceVerticalStrip(*img, viewportDev, true);
+     }
+-    else if (settings->pageLayoutMode == 1)
++    else if (effectivePageLayout() == 1)
+     {
+         // Full Width (Paged): split wide spreads first if enabled, else step vertically by screenful
+         if (settings->autoSplitSpreads && img->width() > static_cast<int>(img->height() * 1.2))
+@@ -628,15 +670,13 @@ void MangaReaderWidget::updatePanelButton()
+         return;
+     }
+     if (settings->panelMode)
+-        panelModeButton->setText(settings->readingDirectionRtl ? QStringLiteral("Panel·RTL")
+-                                                               : QStringLiteral("Panel·LTR"));
+-    else if (settings->pageLayoutMode == 2)
++        panelModeButton->setText(effectiveRtl() ? QStringLiteral("Panel·RTL") : QStringLiteral("Panel·LTR"));
++    else if (effectivePageLayout() == 2)
+         panelModeButton->setText(QStringLiteral("Webtoon"));
+-    else if (settings->pageLayoutMode == 1)
++    else if (effectivePageLayout() == 1)
+         panelModeButton->setText(QStringLiteral("Full W"));
+     else
+-        panelModeButton->setText(settings->readingDirectionRtl ? QStringLiteral("Read·RTL")
+-                                                               : QStringLiteral("Read·LTR"));
++        panelModeButton->setText(effectiveRtl() ? QStringLiteral("Read·RTL") : QStringLiteral("Read·LTR"));
+ }
+ 
+ void MangaReaderWidget::openReaderPrefsDialog()
+@@ -712,11 +752,11 @@ void MangaReaderWidget::openReaderPrefsDialog()
+ 
+     auto refreshPills = [&]()
+     {
+-        stylePill(btnRtl, settings->readingDirectionRtl);
+-        stylePill(btnLtr, !settings->readingDirectionRtl);
+-        stylePill(btnFit, settings->pageLayoutMode == 0);
+-        stylePill(btnFull, settings->pageLayoutMode == 1);
+-        stylePill(btnWeb, settings->pageLayoutMode == 2);
++        stylePill(btnRtl, effectiveRtl());
++        stylePill(btnLtr, !effectiveRtl());
++        stylePill(btnFit, effectivePageLayout() == 0);
++        stylePill(btnFull, effectivePageLayout() == 1);
++        stylePill(btnWeb, effectivePageLayout() == 2);
+         // Guided View decides the regions itself: the layout modes can't apply while it is on
+         btnFit->setEnabled(!settings->panelMode);
+         btnFull->setEnabled(!settings->panelMode);
+@@ -726,49 +766,65 @@ void MangaReaderWidget::openReaderPrefsDialog()
+ 
+     auto applyNow = [this]()
+     {
+-        settings->scheduleSerialize();
++        if (manga)
++            manga->serialize();
++        else
++            settings->scheduleSerialize();
+         lastTurnDirection = Forward;
+         applyReaderOptions();
+     };
++    auto setDirection = [this, refreshPills](bool rtl)
++    {
++        if (manga)
++        {
++            manga->rtlOverride = rtl ? 1 : 0;
++        }
++        else
++        {
++            settings->readingDirectionRtl = rtl;
++            // the unified direction: RTL advances to the left (tap left / swipe right)
++            settings->tabAdvance = rtl ? Left : Right;
++            settings->swipeAdvance = rtl ? Right : Left;
++        }
++        refreshPills();
++    };
++    auto setLayout = [this, refreshPills](int layout)
++    {
++        if (manga)
++            manga->layoutOverride = layout;
++        else
++            settings->pageLayoutMode = layout;
++        refreshPills();
++    };
+ 
+     connect(btnRtl, &QPushButton::clicked, &dlg,
+             [&]()
+             {
+-                settings->readingDirectionRtl = true;
+-                // the unified direction: RTL advances to the left (tap left / swipe right)
+-                settings->tabAdvance = Left;
+-                settings->swipeAdvance = Right;
+-                refreshPills();
++                setDirection(true);
+                 applyNow();
+             });
+     connect(btnLtr, &QPushButton::clicked, &dlg,
+             [&]()
+             {
+-                settings->readingDirectionRtl = false;
+-                settings->tabAdvance = Right;
+-                settings->swipeAdvance = Left;
+-                refreshPills();
++                setDirection(false);
+                 applyNow();
+             });
+     connect(btnFit, &QPushButton::clicked, &dlg,
+             [&]()
+             {
+-                settings->pageLayoutMode = 0;
+-                refreshPills();
++                setLayout(0);
+                 applyNow();
+             });
+     connect(btnFull, &QPushButton::clicked, &dlg,
+             [&]()
+             {
+-                settings->pageLayoutMode = 1;
+-                refreshPills();
++                setLayout(1);
+                 applyNow();
+             });
+     connect(btnWeb, &QPushButton::clicked, &dlg,
+             [&]()
+             {
+-                settings->pageLayoutMode = 2;
+-                refreshPills();
++                setLayout(2);
+                 applyNow();
+             });
+     connect(cbPanels, &QCheckBox::toggled, &dlg,
+diff --git a/src/widgets/mangareaderwidget.h b/src/widgets/mangareaderwidget.h
+index d73af8d..efa0f7e 100644
+--- a/src/widgets/mangareaderwidget.h
++++ b/src/widgets/mangareaderwidget.h
+@@ -43,8 +43,8 @@ public:
+     bool addImageToCache(const QString &path, QSharedPointer<QImage> img);
+     void updateMenuBar();
+     void setSettings(Settings *settings);
+-    // the manga whose pages are shown: the bookmarks are kept by it
+-    void setManga(const QString &sourceName, const QString &mangaUrl);
++    // the manga whose pages are shown: its bookmarks and its reading overrides
++    void setManga(QSharedPointer<MangaInfo> manga);
+     // gamma and the status footer, from the settings (called again when they change)
+     void applyReaderOptions();
+     QDialog *gotoDialog() const { return gotodialog; }
+@@ -109,8 +109,13 @@ private:
+ 
+     // The page the reader is on and its bookmarks (★ in the bottom bar)
+     ReadingProgress currentProgress;
++    QSharedPointer<MangaInfo> manga;
+     QString mangaSourceName;
+     QString mangaUrl;
++    bool effectiveRtl() const;
++    int effectivePageLayout() const;
++    AdvancePageGestureDirection effectiveTabSide() const;
++    AdvancePageGestureDirection effectiveSwipeSide() const;
+     QList<Bookmark> bookmarks;
+     QPushButton *bookmarkButton = nullptr;
+     void toggleBookmark();
+diff --git a/src/widgets/settingsdialog.cpp b/src/widgets/settingsdialog.cpp
+index 374e549..fb70b82 100644
+--- a/src/widgets/settingsdialog.cpp
++++ b/src/widgets/settingsdialog.cpp
+@@ -66,6 +66,9 @@ SettingsDialog::SettingsDialog(Settings *settings, SourceRegistry *sources, QWid
+         comboBoxWifiSaver = makeComboRow(
+             QStringLiteral("Offline Wi-Fi saver:"),
+             {QStringLiteral("Off"), QStringLiteral("Ask"), QStringLiteral("Auto Turn Off")});
++        comboBoxTapCenter = makeComboRow(
++            QStringLiteral("Tap center:"),
++            {QStringLiteral("Open menu"), QStringLiteral("Next page"), QStringLiteral("Previous page")});
+     }
+ 
+     for (auto item : this->findChildren<QComboBox *>())
+@@ -160,6 +163,8 @@ void SettingsDialog::resetUI()
+         comboBoxPageLayout->setCurrentIndex(qBound(0, settings->pageLayoutMode, 2));
+     if (comboBoxWifiSaver)
+         comboBoxWifiSaver->setCurrentIndex(qBound(0, settings->wifiSaverMode, 2));
++    if (comboBoxTapCenter)
++        comboBoxTapCenter->setCurrentIndex(qBound(0, settings->tapCenterAction, 2));
+     ui->lineEditProxy->setText(settings->proxy);
+     ui->checkBoxDoh->setChecked(settings->dohEnabled);
+     ui->checkBoxAutoUpdateSources->setChecked(settings->autoUpdateSources);
+diff --git a/src/widgets/settingsdialog.h b/src/widgets/settingsdialog.h
+index 55d3499..a944efb 100644
+--- a/src/widgets/settingsdialog.h
++++ b/src/widgets/settingsdialog.h
+@@ -10,6 +10,7 @@
+ 
+ class QCheckBox;
+ class QComboBox;
++class QCheckBox;
+ 
+ namespace Ui
+ {
+@@ -61,6 +62,7 @@ private:
+     QCheckBox *checkBoxAutoSplitSpreads = nullptr;
+     QCheckBox *checkBoxAutoContrast = nullptr;
+     QComboBox *comboBoxReadingDirection = nullptr;
++    QComboBox *comboBoxTapCenter = nullptr;
+     QComboBox *comboBoxPageLayout = nullptr;
+     QComboBox *comboBoxWifiSaver = nullptr;
+ };
+-- 
+2.34.1
+

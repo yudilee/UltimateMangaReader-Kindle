@@ -242,6 +242,24 @@ published that way is installed on the next check.
   + 5/10, for a quick "download the next few unread chapters". (The app already flows into the next
   chapter at the end of one, and returns to the info page after the last.)
 
+
+## 17. Per-manga overrides, read marks, center tap, download pause (patch 0030)
+
+* **Per-manga reading direction and layout** — the Read sheet in the reader now stores the direction
+  (RTL/LTR) and the page layout (Fit Screen / Full Width / Webtoon) **for that manga** (in its
+  `mangainfo.dat`); the Settings dialog remains the default for manga that have none. Taps and swipes
+  follow the effective direction, and older `mangainfo.dat` files still load.
+* **Fix: the reader's ★ did nothing** in the 0028 build — the reader had not been told which manga it
+  was showing (`currentMangaChanged`), so the bookmark button had no target. The reader now receives
+  the manga, which also loads its overrides.
+* **Read marks** — a **Read** button on the manga info header opens a checked list of the chapters
+  (newest first): tick what has been read and Apply. The reading state is a single run, so the last
+  ticked chapter becomes the reading position (chapter 1 is the lowest).
+* **Tap center** — Settings → *Tap center*: *Open menu* (default), *Next page*, *Previous page*. The
+  side zones still turn pages, the top/bottom bands still open the menu.
+* **Pause/Resume downloads** — a Pause button in the Download Status dialog: running image downloads
+  finish, the rest wait; Resume continues from where it stopped. Retry failed as before.
+
 ---
 
 ## Known limitations
