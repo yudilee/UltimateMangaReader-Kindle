@@ -1,0 +1,28 @@
+From 3a8e697c708ccaa4c48108b7102f091a397bc317 Mon Sep 17 00:00:00 2001
+From: yudilee <yudi@hartonomotor-group.com>
+Date: Wed, 16 Dec 2026 09:23:09 +0700
+Subject: [PATCH] Default source repository: our published sources
+
+The check on open now looks at
+https://raw.githubusercontent.com/yudilee/UltimateMangaReader-Kindle/main/sources/ (the sources/
+of the project repository, kept in sync by tools/sync-sources.sh), so the sources added here (and
+any added later) are updated over the network, not only by a deploy.
+---
+ src/staticsettings.h | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/src/staticsettings.h b/src/staticsettings.h
+index 268729f..d8200f3 100644
+--- a/src/staticsettings.h
++++ b/src/staticsettings.h
+@@ -80,6 +80,6 @@ private:
+         sourcesDir = QCoreApplication::applicationDirPath() + "/sources/";
+         mangaListDir = cacheDir + "mangalists/";
+         installedSourcesDir = cacheDir + "sources/";
+-        defaultSourcesRepository = "https://raw.githubusercontent.com/Rain92/UMR-MangaSources/master/";
++        defaultSourcesRepository = "https://raw.githubusercontent.com/yudilee/UltimateMangaReader-Kindle/main/sources/";
+     };
+ };
+-- 
+2.34.1
+

@@ -1,0 +1,14 @@
+# MG Komik: an indonesian site with plain html pages. A manga is /komik/<slug>/, its chapters are
+# #chapterList .chapter-list-item links and the pages are the .reading-content images of the chapter
+# page. The list is /komik/?filter=&order_by=trending&page=N (cards are .manga-card).
+name: MG Komik
+baseUrl: https://web1.mgkomik.cc
+language: id
+
+info:
+  timeout: 12000
+  expect: 'manga-title'
+  cover: '<img[^>]*class="[^"]*manga-cover-large[^"]*"[^>]*src="([^"]+)"'
+  status: '(?s)status-(?:Ongoing|ongoing|Completed|completed)'
+
+# the list, the chapters and the pages: mgkomik.lua

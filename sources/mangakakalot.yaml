@@ -1,0 +1,26 @@
+# Mangakakalot: mangakakalot.com and manganato.com are gone, the mirrors mangakakalot.gg, natomanga.com and
+# nelomanga.net have a Cloudflare challenge in front of every page except the start page.
+name: Mangakakalot
+baseUrl: https://www.mangakakalove.com
+language: en
+headers:
+  # the image cdns only answer with the Referer of a mirror
+  2xstorage.com: {Referer: 'https://www.mangakakalove.com/'}
+  waitst.com: {Referer: 'https://www.mangakakalove.com/'}
+  # Cloudflare in front of the site: without Accept/UA it answers a challenge to some clients
+  mangakakalove.com: {Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+                      User-Agent: 'Mozilla/5.0 (Linux; Android 11) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Mobile Safari/537.36'}
+
+info:
+  timeout: 6000
+  expect: 'data-comic-slug="'
+  author: '(?s)<li>Author\(s\)\s*:(.*?)</li>'
+  status: '<li>Status\s*:([^<]*)</li>'
+  genres: '(?s)<li class="genres">Genres\s*:(.*?)</li>'
+  summary:
+    match: '(?s)<div id="contentBox"[^>]*>(?:\s*<h2>.*?</h2>)?(.*?)</div>'
+    remove: '\[.*?\]'
+    lua: summary
+  cover: ['<div class="manga-info-pic">\s*<img src="([^"]*)"', '<meta property="og:image" content="([^"]*)"']
+
+# the list (sitemaps), the chapters (api) and the pages: mangakakalot.lua

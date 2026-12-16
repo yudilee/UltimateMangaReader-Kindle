@@ -1,0 +1,20 @@
+# MangaKatana: plain html. A manga is /manga/<slug>.<id>, a chapter /manga/<slug>.<id>/c<num>, its
+# pages are in a "var thzq = [...]" array of the chapter page (the <img> tags are filled by script).
+# The list is the directory at /manga?page=N, whose entries are h3.title links.
+name: MangaKatana
+baseUrl: https://mangakatana.com
+language: en
+headers:
+  # the image host answers the site's own Referer
+  mangakatana.com: {Referer: 'https://mangakatana.com/'}
+
+info:
+  timeout: 10000
+  expect: 'class="intro"'
+  status: '(?s)Status:\s*</?(?:h\d|div|span|b|strong)[^>]*>\s*([A-Za-z ]+?)\s*<'
+  author: '(?s)Author\(s\)\s*/\s*Artist\(s\):\s*(.*?)</div>'
+  genres: '(?s)Genres:\s*(.*?)</div>'
+  summary: {match: '(?s)Description\s*</div>\s*<div[^>]*>(.*?)</div>', lines: true}
+  cover: '<img src="(https://mangakatana\.com/imgs/cover/[^"]+)"'
+
+# the list, the chapters and the pages: mangakatana.lua

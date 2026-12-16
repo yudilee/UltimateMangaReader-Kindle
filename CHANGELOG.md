@@ -215,6 +215,15 @@ Bundled sources (`umr/sources/`, installed to `bin/cache/sources/`):
   the list's size and date (or “no list yet”) and base URL, and **Test** sends a request to the
   selected source's base URL, reporting the HTTP status or the error.
 
+
+## 14. The sources repository is this project (patch 0027)
+
+`autoUpdateSources` now checks **`https://raw.githubusercontent.com/yudilee/UltimateMangaReader-Kindle/main/sources/`**
+by default: the sources/ of this repository, which `tools/sync-sources.sh` copies out of the
+`umr/sources` submodule before a push. The added sources (and any new ones) therefore arrive over the
+internet on the next open — no redeploy needed. A source added to `umr/sources/index.yaml` and
+published that way is installed on the next check.
+
 ---
 
 ## Known limitations

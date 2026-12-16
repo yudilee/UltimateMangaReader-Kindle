@@ -1,0 +1,14 @@
+# Komik Station: indonesian, on the mangathemesia theme, plain html.
+# The list is /manga?page=N (cards .bsx with a[title]), a manga is /manga/<slug>/, its chapters are
+# the #chapterlist links and the pages are the #readerarea images (lazy: data-src/data-lazy-src).
+name: Komik Station
+baseUrl: https://komikstation.org
+language: id
+
+info:
+  timeout: 15000
+  expect: 'entry-title'
+  cover: '(?s)<(?:div class="thumb"|div[^>]*itemprop="image")[^>]*>\s*<img[^>]*(?:data-lazy-src|data-src|src)="([^"]+)"'
+  status: '(?s)(?:Status|status)[^<]*</td>\s*<td[^>]*>\s*([^<]+)'
+
+# the list, the chapters and the pages: ngomik.lua

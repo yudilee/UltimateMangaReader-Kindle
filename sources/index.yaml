@@ -1,0 +1,83 @@
+# The sources and the libraries of their scripts, see README.md. Count up the minor version of an entry with every
+# change of its files: the app installs an entry when the repository has a newer version of it. The major version is
+# the one of the app (LuaSource::majorVersion).
+libraries:
+  - id: common
+    version: 3.3
+sources:
+  - id: mangakakalot
+    name: Mangakakalot
+    version: 3.3
+    files: [mangakakalot.yaml, mangakakalot.lua, mangakakalot.png]
+  - id: mangatown
+    name: MangaTown
+    version: 3.1
+    files: [mangatown.yaml, mangatown.lua, mangatown.png]
+  - id: mangahere
+    name: MangaHere
+    version: 3.1
+    files: [mangahere.yaml, mangahere.lua, mangahere.png]
+  - id: mangadex
+    name: MangaDex
+    version: 3.4
+    files: [mangadex.yaml, mangadex.lua, mangadex.png]
+  - id: comick
+    name: Comick
+    version: 3.4
+    files: [comick.yaml, comick.lua, comick.png]
+  - id: akazascans
+    name: Akaza Scans
+    version: 3.6
+    files: [akazascans.yaml, akazascans.lua]
+  - id: komikstation
+    name: Komik Station
+    version: 3.6
+    files: [komikstation.yaml, komikstation.lua]
+  - id: asterscans
+    name: Aster Scans
+    version: 3.6
+    files: [asterscans.yaml, asterscans.lua]
+  - id: ngomik
+    name: Ngomik
+    version: 3.6
+    files: [ngomik.yaml, ngomik.lua]
+  - id: arenascans
+    name: Arena Scans
+    version: 3.6
+    files: [arenascans.yaml, arenascans.lua]
+  - id: aquamanga
+    name: Aqua Manga
+    version: 3.6
+    files: [aquamanga.yaml, aquamanga.lua]
+  - id: manhuaplus
+    name: Manhua Plus
+    version: 3.6
+    files: [manhuaplus.yaml, manhuaplus.lua]
+  - id: mgkomik
+    name: MG Komik
+    version: 3.6
+    files: [mgkomik.yaml, mgkomik.lua]
+  - id: mangadistrict
+    name: Manga District
+    version: 3.0
+    files: [mangadistrict.yaml, mangadistrict.lua]
+  - id: bacakomik
+    name: BacaKomik
+    version: 3.0
+    files: [bacakomik.yaml, bacakomik.lua]
+  - id: komikindoid
+    name: KomikIndoID
+    version: 3.0
+    files: [komikindoid.yaml, komikindoid.lua]
+  - id: mangakatana
+    name: MangaKatana
+    version: 3.4
+    files: [mangakatana.yaml, mangakatana.lua]
+  - id: keikomik
+    name: Keikomik
+    version: 3.2
+    files: [keikomik.yaml, keikomik.lua]
+  - id: mangaplus
+    name: MangaPlus
+    version: 3.1
+    files: [mangaplus.yaml, mangaplus.lua, mangaplus.png]

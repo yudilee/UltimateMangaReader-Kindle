@@ -1,0 +1,11 @@
+# KomikIndoID: indonesian, on the "komikindo" theme, plain html. The list is /daftar-manga/page/N/,
+# the chapters are the #chapter_list rows and the pages are the images whose alt says "Chapter".
+name: KomikIndoID
+baseUrl: https://komikindo.ch
+language: id
+
+info:
+  timeout: 15000
+  expect: 'entry-title'
+  cover: '(?s)<div class="thumb">\s*<img[^>]*(?:data-lazy-src|data-src|src)="([^"]+)"'
+  status: '(?s)Status[^<]*</b>[^<]*:?\s*([^<]+)'

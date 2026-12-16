@@ -1,0 +1,21 @@
+# Manhua Plus: english, on the "madara" theme (the shared template of many wordpress manga sites).
+# Its catalogue is loaded by a POST ajax there, which our lua cannot do, but the archive pages are
+# server rendered: /manga/?page=N&m_orderby=views. A manga is /manga/<slug>/, a chapter
+# /manga/<slug>/<chapter-slug>/ and its pages are the .reading-content images.
+name: Manhua Plus
+baseUrl: https://manhuaplus.com
+headers:
+  # the pages are on manhuaplus.com but the pages' images are served from here
+  cdn.manhuaplus.com: {Referer: 'https://manhuaplus.com/'}
+language: en
+
+info:
+  timeout: 15000
+  expect: 'post-title'
+  cover: '(?s)<div class="summary_image">\s*<a[^>]*>\s*<img[^>]*(?:data-src|src)="([^"]+)"'
+  summary: '(?s)<div class="description-summary">.*?<div class="summary__content">(.*?)</div>'
+  status: '(?s)Status\s*</h5>\s*<div[^>]*>\s*([^<]+)'
+  author: '(?s)<div class="author-content">(.*?)</div>'
+  genres: '(?s)<div class="genres-content">(.*?)</div>'
+
+# the list, the chapters and the pages: manhuaplus.lua

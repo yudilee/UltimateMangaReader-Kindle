@@ -38,6 +38,10 @@ This project is a Kindle port of **[UltimateMangaReader](https://github.com/Rain
 
 ---
 
+## Sources
+
+The app's 19 sources (per-source definitions + Lua) live in `umr/sources` and are published to [`sources/`](sources/) with `tools/sync-sources.sh`. The app checks the `sources/` of this repository on open (default source repository), so after pushing a new source the installs update themselves. `More → Sources` shows the installed sources, their catalog dates and a Test of the base URL.
+
 ## Features
 
 - **Mihon-Inspired E-Ink UI:** Clean 4-tab navigation (**Library**, **Browse**, **Updates**, **More**) tuned for 300 DPI grayscale displays (`2.0x` DPR scaling while manga pages render at full native resolution).

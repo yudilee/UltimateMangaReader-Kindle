@@ -1,0 +1,13 @@
+# Manga District: english, madara-like (its manga path is /series/<slug>/). The list is the archive
+# page d /manga/page/N/ (the plain ?page= parameter does not paginate), the chapters are the
+# /series/<slug>/chapter-<n>/ links and the pages are the .wp-manga-chapter-img images.
+name: Manga District
+baseUrl: https://mangadistrict.com
+language: en
+
+info:
+  timeout: 15000
+  expect: 'entry-title'
+  cover: '(?s)<div[^>]*class="[^"]*summary_image[^"]*"[^>]*>\s*<a[^>]*>\s*<img[^>]*(?:data-src|data-lazy-src|src)="([^"]+)"'
+
+# the list, the chapters and the pages: mangadistrict.lua

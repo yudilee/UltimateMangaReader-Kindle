@@ -1,0 +1,15 @@
+# Keikomik: an indonesian scan site, plain html (a small cms, not wordpress). A manga is
+# /komik/<slug>/, a chapter /chapter/<slug>-chapter-<n>, its pages are plain <img> of the
+# kreisnow.web.id cdn. The list, the chapters and the pages are in keikomik.lua (the list links have
+# nested tags in their titles, so the slug is the reliable part and the title is made from it).
+name: Keikomik
+baseUrl: https://keikomik.site
+language: id
+headers:
+  kreisnow.web.id: {Referer: 'https://keikomik.site/'}
+
+info:
+  timeout: 10000
+  expect: '<h1'
+  status: '(Ongoing|Completed|Hiatus)'
+  cover: '<img[^>]*src="(https://kreisnow\.web\.id/[^"]+)"'
