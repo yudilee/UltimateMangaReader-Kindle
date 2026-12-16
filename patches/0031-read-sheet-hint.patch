@@ -1,0 +1,40 @@
+From f0ae811aa35812a686681078496e4ca2fc100cc2 Mon Sep 17 00:00:00 2001
+From: yudilee <yudi@hartonomotor-group.com>
+Date: Wed, 16 Dec 2026 09:49:47 +0700
+Subject: [PATCH] Read sheet: say that the preferences are stored for the manga
+ (Settings has the defaults)
+
+---
+ src/widgets/mangareaderwidget.cpp | 9 +++++++++
+ 1 file changed, 9 insertions(+)
+
+diff --git a/src/widgets/mangareaderwidget.cpp b/src/widgets/mangareaderwidget.cpp
+index 0a1be04..7c4a7a7 100644
+--- a/src/widgets/mangareaderwidget.cpp
++++ b/src/widgets/mangareaderwidget.cpp
+@@ -4,6 +4,7 @@
+ #include <QCheckBox>
+ #include <QDateTime>
+ #include <QDialog>
++#include <QLabel>
+ #include <QMouseEvent>
+ #include <QPushButton>
+ #include <QSignalBlocker>
+@@ -697,6 +698,14 @@ void MangaReaderWidget::openReaderPrefsDialog()
+     title->setStyleSheet(QStringLiteral("font-size: 11pt; font-weight: bold; border-bottom: 2px solid black; padding-bottom: 4px;"));
+     vbox->addWidget(title);
+ 
++    if (manga)
++    {
++        auto *hint = new QLabel(QStringLiteral("Stored for this manga. The Settings dialog has the defaults."), &dlg);
++        hint->setWordWrap(true);
++        hint->setStyleSheet(QStringLiteral("font-size: 8pt;"));
++        vbox->addWidget(hint);
++    }
++
+     auto stylePill = [](QPushButton *btn, bool active)
+     {
+         btn->setProperty("type", active ? "primary" : "pager");
+-- 
+2.34.1
+
